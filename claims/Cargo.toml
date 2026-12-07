@@ -1,0 +1,16 @@
+[package]
+name = "claims"
+description = "Independent Rust/WASM land-claiming plugin for BeichenMC with GriefPrevention-compatible commands, chunk index, trust levels, and border visualization."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+beichen-plugin-bindings.workspace = true
+beichen-plugin-fmt.workspace = true
+claims-core = { path = "../core" }
+parking_lot.workspace = true

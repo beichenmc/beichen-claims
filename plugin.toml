@@ -1,0 +1,39 @@
+# beichen-claims — Player self-service land claiming with spatial chunk index and trust hierarchy.
+commands = [
+  "claim", "unclaim", "abandonclaim", "abandonallclaims", "claimslist",
+  "subdivideclaims", "extendclaim",
+  "trust", "accesstrust", "containertrust", "permissiontrust", "untrust", "trustlist",
+  "claimflag",
+  "ignoreclaims", "adminclaims", "adjustbonusclaimblocks",
+]
+
+[command-permissions]
+"claim" = ["claims.claim", "griefprevention.claims"]
+"unclaim" = ["claims.claim", "griefprevention.claims"]
+"abandonclaim" = ["claims.claim", "griefprevention.claims"]
+"abandonallclaims" = ["claims.claim", "griefprevention.claims"]
+"claimslist" = ["claims.claim", "griefprevention.claims"]
+"subdivideclaims" = ["claims.claim", "griefprevention.claims"]
+"extendclaim" = ["claims.claim", "griefprevention.claims"]
+"trust" = ["claims.trust", "griefprevention.claims"]
+"accesstrust" = ["claims.trust", "griefprevention.claims"]
+"containertrust" = ["claims.trust", "griefprevention.claims"]
+"permissiontrust" = ["claims.trust", "griefprevention.claims"]
+"untrust" = ["claims.trust", "griefprevention.claims"]
+"trustlist" = ["claims.trust", "griefprevention.claims"]
+"claimflag" = ["claims.claim", "griefprevention.claims"]
+"ignoreclaims" = ["claims.ignoreclaims", "griefprevention.ignoreclaims"]
+"adminclaims" = ["claims.adminclaims", "griefprevention.adminclaims"]
+"adjustbonusclaimblocks" = ["claims.adjustclaimblocks", "griefprevention.adjustclaimblocks"]
+
+[permissions]
+"claims.claim" = "true"
+"claims.trust" = "true"
+"claims.ignoreclaims" = "op"
+"claims.adminclaims" = "op"
+"claims.adjustclaimblocks" = "op"
+"claims.admin" = "op"
+
+[limits]
+memory_mib = 32
+call_budget_ms = 25

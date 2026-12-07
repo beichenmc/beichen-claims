@@ -1,0 +1,11 @@
+[package]
+name = "claims-core"
+description = "Pure-Rust spatial chunk index, claim block accrual, trust hierarchy, and YAML persistence for the BeichenMC Claims WASM plugin."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_yaml.workspace = true
