@@ -41,6 +41,7 @@ dependencies = [
  "beichen-plugin-fmt",
  "claims-core",
  "parking_lot",
+ "wit-bindgen",
 ]
 
 [[package]]

@@ -613,7 +613,7 @@ mod tests {
                 &cfg,
             )
             .unwrap();
-        assert_eq!(store.remaining_blocks("u1", &cfg), 0);
+        assert_eq!(store.remaining_blocks("u1", &cfg), cfg.initial_blocks - 100);
         assert_eq!(store.claim_at("minecraft:overworld", 5, 5).unwrap().id, id);
         assert!(store.claim_at("minecraft:overworld", 10, 5).is_none());
 
@@ -636,7 +636,7 @@ mod tests {
         // Abandon frees blocks and clears spatial index
         store.abandon_claim(id, "u1", false).unwrap();
         assert!(store.claim_at("minecraft:overworld", 5, 5).is_none());
-        assert_eq!(store.remaining_blocks("u1", &cfg), 600);
+        assert_eq!(store.remaining_blocks("u1", &cfg), cfg.initial_blocks + 500);
     }
 
     #[test]

@@ -25,7 +25,7 @@ impl Default for ClaimsConfig {
             prefix: "<gold>[Claims]</gold> ".to_string(),
             claim_tool: "minecraft:golden_shovel".to_string(),
             inspect_tool: "minecraft:stick".to_string(),
-            initial_blocks: 100,
+            initial_blocks: 256,
             blocks_per_hour: 100,
             max_accrued_blocks: 80_000,
             min_claim_width: 5,

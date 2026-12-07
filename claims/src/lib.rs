@@ -1,4 +1,4 @@
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 //! `claims` — Independent Rust/WASM land-claiming plugin for BeichenMC.
 //!
 //! Features:
@@ -1147,3 +1147,121 @@ impl Guest for ClaimsPlugin {
 }
 
 bindings::export!(ClaimsPlugin with_types_in bindings);
+
+#[allow(unsafe_code)]
+mod block_physics {
+    wit_bindgen::generate!({
+        world: "block-physics-extension",
+        pub_export_macro: true,
+        export_macro_name: "export_block_physics",
+        inline: r#"
+            package beichenmc:block-physics@0.1.0;
+
+            interface block-physics {
+                record block-pos {
+                    x: s32,
+                    y: s32,
+                    z: s32,
+                }
+
+                on-block-piston: func(
+                    %world: string,
+                    piston: block-pos,
+                    direction: u8,
+                    extending: bool,
+                    moved-from: list<block-pos>,
+                    moved-to: list<block-pos>,
+                    destroyed: list<block-pos>,
+                ) -> bool;
+
+                on-block-from-to: func(
+                    %world: string,
+                    from-pos: block-pos,
+                    to-pos: block-pos,
+                    fluid: string,
+                ) -> bool;
+
+                on-block-spread: func(
+                    %world: string,
+                    source: block-pos,
+                    target: block-pos,
+                    block: string,
+                ) -> bool;
+            }
+
+            world block-physics-extension {
+                export block-physics;
+            }
+        "#,
+    });
+
+    pub use exports::beichenmc::block_physics::block_physics::{
+        BlockPos, Guest as BlockPhysicsGuest,
+    };
+}
+
+impl block_physics::BlockPhysicsGuest for ClaimsPlugin {
+    fn on_block_piston(
+        world: String,
+        piston: block_physics::BlockPos,
+        _direction: u8,
+        _extending: bool,
+        moved_from: Vec<block_physics::BlockPos>,
+        moved_to: Vec<block_physics::BlockPos>,
+        destroyed: Vec<block_physics::BlockPos>,
+    ) -> bool {
+        let guard = RUNTIME.lock();
+        let Some(rt) = guard.as_ref() else {
+            return false;
+        };
+        let piston_claim = rt.store.claim_at(&world, piston.x, piston.z).map(|c| c.id);
+        for pos in moved_from.iter().chain(moved_to.iter()).chain(destroyed.iter()) {
+            if let Some(target_claim) = rt.store.claim_at(&world, pos.x, pos.z)
+                && piston_claim != Some(target_claim.id)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn on_block_from_to(
+        world: String,
+        from_pos: block_physics::BlockPos,
+        to_pos: block_physics::BlockPos,
+        _fluid: String,
+    ) -> bool {
+        let guard = RUNTIME.lock();
+        let Some(rt) = guard.as_ref() else {
+            return false;
+        };
+        let Some(to_claim) = rt.store.claim_at(&world, to_pos.x, to_pos.z) else {
+            return false;
+        };
+        let from_claim = rt
+            .store
+            .claim_at(&world, from_pos.x, from_pos.z)
+            .map(|c| c.id);
+        from_claim != Some(to_claim.id)
+    }
+
+    fn on_block_spread(
+        world: String,
+        _source: block_physics::BlockPos,
+        target: block_physics::BlockPos,
+        _block: String,
+    ) -> bool {
+        let guard = RUNTIME.lock();
+        let Some(rt) = guard.as_ref() else {
+            return false;
+        };
+        rt.store
+            .claim_at(&world, target.x, target.z)
+            .is_some_and(|c| !c.flags.fire_spread)
+    }
+}
+
+#[allow(unsafe_code)]
+const _: () = {
+    block_physics::export_block_physics!(ClaimsPlugin with_types_in block_physics);
+};
