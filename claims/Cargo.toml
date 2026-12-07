@@ -14,4 +14,3 @@ beichen-plugin-bindings.workspace = true
 beichen-plugin-fmt.workspace = true
 claims-core = { path = "../core" }
 parking_lot.workspace = true
-wit-bindgen = "0.62"
