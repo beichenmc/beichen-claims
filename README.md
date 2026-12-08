@@ -2,7 +2,7 @@
 
 Independent Rust/WASM land-claiming plugin for BeichenMC with GriefPrevention-compatible commands, O(1) spatial chunk indexing, playtime-accrued claim blocks, hierarchical trust levels, per-claim flags, and particle border visualization.
 
-Target runtime: **BeichenMC `v0.2.0-mc26.3`** (`beichenmc:plugin@0.14.0` WIT / `wasm32-wasip2`).
+Target runtime: **BeichenMC `v0.3.0-mc26.4`** (`beichenmc:plugin@0.14.0` WIT / `wasm32-wasip2`).
 
 ## Features
 
