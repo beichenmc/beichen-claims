@@ -1,0 +1,655 @@
+/// Tier-B live-reloadable land claiming and protection plugin (`caps: []`).
+///
+/// Built with `--emit dylib --state-type xb_api.HotPluginContext`.
+/// Provides chunk and two-corner land claiming, claim block budgets with bonus
+/// adjustments, hierarchical trust levels, per-claim flags, admin bypass/mode
+/// tools, O(1) spatial chunk indexing, and persistence across restarts and
+/// live `/xreload` swaps.
+namespace xb_claims
+
+priv fn current_abi_version() -> u32 {
+    xb_api.HOT_ABI_VERSION
+}
+
+@export("xb_plugin_abi_version")
+pub fn abi_version() -> u32 {
+    current_abi_version()
+}
+
+@export("xb_plugin_on_event")
+pub fn on_event(ctx_handle: u64) -> i32 {
+    // Sentinel handle 0 probes ABI version.
+    if ctx_handle == 0u64 {
+        return current_abi_version().cast_signed()
+    }
+    if current_abi_version() != xb_api.HOT_ABI_VERSION {
+        return xb_api.HOT_RET_ALLOW
+    }
+    std.hot.with_box_mut<xb_api.HotPluginContext, i32>(ctx_handle) { mut ctx =>
+        handle_event(mut ctx)
+    }
+}
+
+priv fn reply_cancel(mut ctx: xb_api.HotPluginContext, msg: str) -> i32 {
+    ctx.handled_command = true
+    ctx.cancel_event = true
+    ctx.reply_text = xb_api.own_str(msg)
+    xb_api.HOT_RET_CANCEL
+}
+
+priv fn deny_action(mut ctx: xb_api.HotPluginContext, reason: str, msg: str) -> i32 {
+    ctx.cancel_event = true
+    ctx.cancel_reason = xb_api.own_str(reason)
+    ctx.reply_text = xb_api.own_str(msg)
+    xb_api.HOT_RET_CANCEL
+}
+
+priv fn split_command(raw: str) -> (str, str) {
+    let trimmed = raw.trim()
+    let body = if trimmed.starts_with("/") {
+        xb_api.own_str(trimmed[1..trimmed.len()])
+    } else {
+        xb_api.own_str(trimmed)
+    }
+    let clean = body.trim()
+    if clean.is_empty() {
+        return ("", "")
+    }
+    try {
+        let idx = clean.find(" ")?
+        let cmd_raw = xb_api.own_str(clean[0..idx])
+        let rest_raw = xb_api.own_str(clean[idx..clean.len()])
+        (to_ascii_lower(cmd_raw), rest_raw.trim())
+    } catch {
+        NotFound { .. } => (to_ascii_lower(clean), ""),
+    }
+}
+
+priv fn split_args(args: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let clean = args.trim()
+    if clean.is_empty() {
+        return out
+    }
+    let raw = clean.split(" ")
+    for i in 0..raw.len() {
+        let tok = raw[i].trim()
+        if !tok.is_empty() {
+            out.push(xb_api.own_str(tok))
+        }
+    }
+    out
+}
+
+priv fn parse_bool_flag(raw: str) -> Option<bool> {
+    let s = to_ascii_lower(raw.trim())
+    if s == "true" || s == "on" || s == "yes" || s == "allow" || s == "1" {
+        return .Some(true)
+    }
+    if s == "false" || s == "off" || s == "no" || s == "deny" || s == "0" {
+        return .Some(false)
+    }
+    .None
+}
+
+priv fn actor_bypass(ctx: xb_api.HotPluginContext) -> bool {
+    ctx.actor_op_level >= 2u8 || is_ignoring_claims(ctx, ctx.actor_name)
+}
+
+priv fn claim_at_actor(ctx: xb_api.HotPluginContext) -> Option<ClaimRecord> {
+    let bx = floor_to_i32(ctx.pos_x)
+    let bz = floor_to_i32(ctx.pos_z)
+    claim_at(ctx, ctx.world_name, bx, bz)
+}
+
+// ---------------------------------------------------------------------------
+// Command handlers
+// ---------------------------------------------------------------------------
+
+priv fn cmd_claim(mut ctx: xb_api.HotPluginContext, args: str) -> i32 {
+    let parts = split_args(args)
+    let bx = floor_to_i32(ctx.pos_x)
+    let bz = floor_to_i32(ctx.pos_z)
+    let rect = if parts.is_empty() {
+        rect_from_chunk(floor_div_16(bx), floor_div_16(bz))
+    } else {
+        let .Some(radius) = parse_i64_safe(parts[0]) else {
+            return reply_cancel(mut ctx, "[claims] Usage: /claim [radius]")
+        }
+        if radius < 2i64 || radius > MAX_CLAIM_RADIUS {
+            return reply_cancel(mut ctx, "[claims] Radius must be between 2 and $MAX_CLAIM_RADIUS.")
+        }
+        let r = radius.to_i32()
+        rect_from_corners(bx - r, bz - r, bx + r, bz + r)
+    }
+    let as_admin = ctx.actor_op_level >= 2u8 && is_admin_claims_mode(ctx, ctx.actor_name)
+    match create_claim(mut ctx, ctx.world_name, ctx.actor_name, rect, as_admin) {
+        .Ok(rec) => {
+            let area = rect_area(rec.rect)
+            if rec.is_admin {
+                reply_cancel(
+                    mut ctx,
+                    "[claims] Created admin claim #${rec.id} (${rec.rect.min_x},${rec.rect.min_z})..(${rec.rect.max_x},${rec.rect.max_z}), area=$area.",
+                )
+            } else {
+                let rem = remaining_blocks(ctx, ctx.actor_name)
+                reply_cancel(
+                    mut ctx,
+                    "[claims] Claimed #${rec.id} (${rec.rect.min_x},${rec.rect.min_z})..(${rec.rect.max_x},${rec.rect.max_z}), area=$area blocks. Remaining: $rem.",
+                )
+            }
+        }
+        .Err(err) => reply_cancel(mut ctx, "[claims] $err"),
+    }
+}
+
+priv fn cmd_abandon_claim(mut ctx: xb_api.HotPluginContext) -> i32 {
+    let .Some(claim) = claim_at_actor(ctx) else {
+        return reply_cancel(mut ctx, "[claims] You are not standing inside a claim.")
+    }
+    let bypass = actor_bypass(ctx)
+    if !bypass && !is_owner(claim, ctx.actor_name) {
+        return reply_cancel(mut ctx, "[claims] You do not own claim #${claim.id}.")
+    }
+    let area = rect_area(claim.rect)
+    let _ = delete_claim(mut ctx, claim.id)
+    if claim.is_admin {
+        reply_cancel(mut ctx, "[claims] Abandoned admin claim #${claim.id}.")
+    } else {
+        let rem = remaining_blocks(ctx, claim.owner_name)
+        reply_cancel(
+            mut ctx,
+            "[claims] Abandoned claim #${claim.id} (refunded $area blocks, remaining: $rem).",
+        )
+    }
+}
+
+priv fn cmd_abandon_all(mut ctx: xb_api.HotPluginContext) -> i32 {
+    let (removed, refunded) = abandon_all_for_player(mut ctx, ctx.actor_name)
+    if removed == 0u64 {
+        return reply_cancel(mut ctx, "[claims] You do not own any claims.")
+    }
+    let rem = remaining_blocks(ctx, ctx.actor_name)
+    reply_cancel(
+        mut ctx,
+        "[claims] Abandoned $removed claim(s), refunded $refunded blocks (remaining: $rem).",
+    )
+}
+
+priv fn cmd_claims_list(mut ctx: xb_api.HotPluginContext, args: str) -> i32 {
+    let parts = split_args(args)
+    let target = if parts.is_empty() {
+        sanitize_token(ctx.actor_name)
+    } else {
+        let requested = sanitize_token(parts[0])
+        let self_lower = to_ascii_lower(sanitize_token(ctx.actor_name))
+        if to_ascii_lower(requested) != self_lower && ctx.actor_op_level < 2u8 {
+            return reply_cancel(mut ctx, "[claims] Permission denied (requires op level 2+).")
+        }
+        requested
+    }
+    let ids = player_claim_ids(ctx, target)
+    let used = used_blocks(ctx, target)
+    let bonus = get_bonus_blocks(ctx, target)
+    let total = total_blocks(ctx, target)
+    let rem = total - used
+    let b = std.bytes.Bytes.new()
+    b.push_str("[claims] ")
+    b.push_str(target)
+    b.push_str(": ")
+    b.push_u64(ids.len())
+    b.push_str(" claim(s) | used=")
+    b.push_i64(used)
+    b.push_str(" remaining=")
+    b.push_i64(rem)
+    b.push_str(" total=")
+    b.push_i64(total)
+    b.push_str(" (bonus=")
+    b.push_i64(bonus)
+    b.push_str(")")
+    for i in 0..ids.len() {
+        if get_claim(ctx, ids[i]) is .Some(rec) {
+            b.push_str(" | ")
+            b.push_str(format_claim_summary(rec))
+        }
+    }
+    reply_cancel(mut ctx, b.into_str_lossy())
+}
+
+priv fn cmd_subdivide(mut ctx: xb_api.HotPluginContext) -> i32 {
+    let next = toggle_subdivide_mode(mut ctx, ctx.actor_name)
+    clear_corner1(mut ctx, ctx.actor_name)
+    if next {
+        reply_cancel(mut ctx, "[claims] Subdivision mode enabled. Use golden shovel for corners.")
+    } else {
+        reply_cancel(mut ctx, "[claims] Subdivision mode disabled.")
+    }
+}
+
+priv fn cmd_extend(mut ctx: xb_api.HotPluginContext, args: str) -> i32 {
+    let parts = split_args(args)
+    if parts.is_empty() {
+        return reply_cancel(mut ctx, "[claims] Usage: /extendclaim <blocks> [north|south|east|west]")
+    }
+    let .Some(amount) = parse_i64_safe(parts[0]) else {
+        return reply_cancel(mut ctx, "[claims] Invalid block count.")
+    }
+    let dir = if parts.len() >= 2u64 {
+        let d = to_ascii_lower(parts[1])
+        if d != "north" && d != "south" && d != "east" && d != "west" && d != "all" {
+            return reply_cancel(mut ctx, "[claims] Invalid direction. Use north, south, east, west, or omit.")
+        }
+        d
+    } else {
+        ""
+    }
+    let .Some(claim) = claim_at_actor(ctx) else {
+        return reply_cancel(mut ctx, "[claims] You are not standing inside a claim.")
+    }
+    let bypass = actor_bypass(ctx)
+    match extend_claim(mut ctx, claim.id, ctx.actor_name, bypass, amount, dir) {
+        .Ok(updated) => {
+            let area = rect_area(updated.rect)
+            let rem = remaining_blocks(ctx, updated.owner_name)
+            let label = if dir.is_empty() || dir == "all" { "symmetrically" } else { dir }
+            if updated.is_admin {
+                reply_cancel(
+                    mut ctx,
+                    "[claims] Extended admin claim #${updated.id} ($label) to (${updated.rect.min_x},${updated.rect.min_z})..(${updated.rect.max_x},${updated.rect.max_z}), area=$area.",
+                )
+            } else {
+                reply_cancel(
+                    mut ctx,
+                    "[claims] Extended claim #${updated.id} ($label) to (${updated.rect.min_x},${updated.rect.min_z})..(${updated.rect.max_x},${updated.rect.max_z}), area=$area (remaining: $rem).",
+                )
+            }
+        }
+        .Err(err) => reply_cancel(mut ctx, "[claims] $err"),
+    }
+}
+
+priv fn cmd_set_trust(mut ctx: xb_api.HotPluginContext, args: str, level: u8, cmd_name: str) -> i32 {
+    let parts = split_args(args)
+    if parts.is_empty() {
+        return reply_cancel(mut ctx, "[claims] Usage: /$cmd_name <player|public>")
+    }
+    let .Some(claim) = claim_at_actor(ctx) else {
+        return reply_cancel(mut ctx, "[claims] You are not standing inside a claim.")
+    }
+    let target = parts[0]
+    let bypass = actor_bypass(ctx)
+    match set_claim_trust(mut ctx, claim.id, ctx.actor_name, bypass, target, level) {
+        .Ok(updated) => {
+            let label = trust_label(level)
+            reply_cancel(
+                mut ctx,
+                "[claims] Granted $label trust to $target on claim #${updated.id}.",
+            )
+        }
+        .Err(err) => reply_cancel(mut ctx, "[claims] $err"),
+    }
+}
+
+priv fn cmd_untrust(mut ctx: xb_api.HotPluginContext, args: str) -> i32 {
+    let parts = split_args(args)
+    if parts.is_empty() {
+        return reply_cancel(mut ctx, "[claims] Usage: /untrust <player|public>")
+    }
+    let .Some(claim) = claim_at_actor(ctx) else {
+        return reply_cancel(mut ctx, "[claims] You are not standing inside a claim.")
+    }
+    let target = parts[0]
+    let bypass = actor_bypass(ctx)
+    match revoke_claim_trust(mut ctx, claim.id, ctx.actor_name, bypass, target) {
+        .Ok((updated, changed)) => {
+            if changed {
+                reply_cancel(mut ctx, "[claims] Revoked trust for $target on claim #${updated.id}.")
+            } else {
+                reply_cancel(mut ctx, "[claims] $target had no trust entry on claim #${updated.id}.")
+            }
+        }
+        .Err(err) => reply_cancel(mut ctx, "[claims] $err"),
+    }
+}
+
+priv fn cmd_trust_list(mut ctx: xb_api.HotPluginContext) -> i32 {
+    let .Some(claim) = claim_at_actor(ctx) else {
+        return reply_cancel(mut ctx, "[claims] You are not standing inside a claim.")
+    }
+    reply_cancel(mut ctx, format_trust_list(claim))
+}
+
+priv fn cmd_claim_flag(mut ctx: xb_api.HotPluginContext, args: str) -> i32 {
+    let parts = split_args(args)
+    if parts.len() < 2u64 {
+        return reply_cancel(
+            mut ctx,
+            "[claims] Usage: /claimflag <pvp|explosions|fire-spread|mob-griefing|public-containers> <true|false>",
+        )
+    }
+    let .Some(enabled) = parse_bool_flag(parts[1]) else {
+        return reply_cancel(mut ctx, "[claims] Invalid value. Use true or false.")
+    }
+    let .Some(claim) = claim_at_actor(ctx) else {
+        return reply_cancel(mut ctx, "[claims] You are not standing inside a claim.")
+    }
+    let bypass = actor_bypass(ctx)
+    match set_claim_flag(mut ctx, claim.id, ctx.actor_name, bypass, parts[0], enabled) {
+        .Ok(updated) => {
+            let .Some(bit) = flag_bit_from_name(parts[0]) else {
+                return reply_cancel(mut ctx, "[claims] Flag updated on claim #${updated.id}.")
+            }
+            let cname = flag_name_from_bit(bit)
+            reply_cancel(mut ctx, "[claims] Claim #${updated.id} flag $cname set to $enabled.")
+        }
+        .Err(err) => reply_cancel(mut ctx, "[claims] $err"),
+    }
+}
+
+priv fn cmd_ignore_claims(mut ctx: xb_api.HotPluginContext) -> i32 {
+    if ctx.actor_op_level < 2u8 {
+        return reply_cancel(mut ctx, "[claims] Permission denied (requires op level 2+).")
+    }
+    let next = toggle_ignore_claims(mut ctx, ctx.actor_name)
+    if next {
+        reply_cancel(mut ctx, "[claims] Now ignoring claim protections.")
+    } else {
+        reply_cancel(mut ctx, "[claims] Claim protections restored.")
+    }
+}
+
+priv fn cmd_admin_claims(mut ctx: xb_api.HotPluginContext) -> i32 {
+    if ctx.actor_op_level < 2u8 {
+        return reply_cancel(mut ctx, "[claims] Permission denied (requires op level 2+).")
+    }
+    let next = toggle_admin_claims_mode(mut ctx, ctx.actor_name)
+    if next {
+        reply_cancel(mut ctx, "[claims] Admin claims mode enabled (unlimited budget).")
+    } else {
+        reply_cancel(mut ctx, "[claims] Admin claims mode disabled.")
+    }
+}
+
+priv fn cmd_adjust_bonus(mut ctx: xb_api.HotPluginContext, args: str) -> i32 {
+    if ctx.actor_op_level < 2u8 {
+        return reply_cancel(mut ctx, "[claims] Permission denied (requires op level 2+).")
+    }
+    let parts = split_args(args)
+    if parts.len() < 2u64 {
+        return reply_cancel(mut ctx, "[claims] Usage: /adjustbonusclaimblocks <player> <delta>")
+    }
+    let target = sanitize_token(parts[0])
+    let .Some(delta) = parse_i64_safe(parts[1]) else {
+        return reply_cancel(mut ctx, "[claims] Invalid delta integer.")
+    }
+    let next_bonus = adjust_bonus_blocks(mut ctx, target, delta)
+    let rem = remaining_blocks(ctx, target)
+    reply_cancel(
+        mut ctx,
+        "[claims] Adjusted $target bonus claim blocks by $delta (bonus=$next_bonus, remaining=$rem).",
+    )
+}
+
+priv fn handle_command(mut ctx: xb_api.HotPluginContext) -> i32 {
+    let (cmd, args) = split_command(ctx.text_arg)
+    if cmd.is_empty() {
+        return xb_api.HOT_RET_ALLOW
+    }
+    if cmd == "claim" {
+        return cmd_claim(mut ctx, args)
+    }
+    if cmd == "unclaim" || cmd == "abandonclaim" {
+        return cmd_abandon_claim(mut ctx)
+    }
+    if cmd == "abandonallclaims" {
+        return cmd_abandon_all(mut ctx)
+    }
+    if cmd == "claimslist" {
+        return cmd_claims_list(mut ctx, args)
+    }
+    if cmd == "subdivideclaims" {
+        return cmd_subdivide(mut ctx)
+    }
+    if cmd == "extendclaim" {
+        return cmd_extend(mut ctx, args)
+    }
+    if cmd == "trust" {
+        return cmd_set_trust(mut ctx, args, TRUST_BUILD, "trust")
+    }
+    if cmd == "accesstrust" {
+        return cmd_set_trust(mut ctx, args, TRUST_ACCESS, "accesstrust")
+    }
+    if cmd == "containertrust" {
+        return cmd_set_trust(mut ctx, args, TRUST_CONTAINER, "containertrust")
+    }
+    if cmd == "permissiontrust" {
+        return cmd_set_trust(mut ctx, args, TRUST_PERMISSION, "permissiontrust")
+    }
+    if cmd == "untrust" {
+        return cmd_untrust(mut ctx, args)
+    }
+    if cmd == "trustlist" {
+        return cmd_trust_list(mut ctx)
+    }
+    if cmd == "claimflag" {
+        return cmd_claim_flag(mut ctx, args)
+    }
+    if cmd == "ignoreclaims" {
+        return cmd_ignore_claims(mut ctx)
+    }
+    if cmd == "adminclaims" {
+        return cmd_admin_claims(mut ctx)
+    }
+    if cmd == "adjustbonusclaimblocks" {
+        return cmd_adjust_bonus(mut ctx, args)
+    }
+    xb_api.HOT_RET_ALLOW
+}
+
+// ---------------------------------------------------------------------------
+// Tool & protection hooks
+// ---------------------------------------------------------------------------
+
+priv fn handle_shovel_click(mut ctx: xb_api.HotPluginContext) -> i32 {
+    let world = sanitize_world(ctx.world_name)
+    let x = ctx.block_x
+    let z = ctx.block_z
+    let corner_opt = get_corner1(ctx, ctx.actor_name)
+    let .Some(c1) = corner_opt else {
+        set_corner1(mut ctx, ctx.actor_name, world, x, z)
+        ctx.cancel_event = true
+        ctx.reply_text = xb_api.own_str("[claims] Corner 1 set at ($x, $z). Click corner 2 with golden shovel.")
+        return xb_api.HOT_RET_CANCEL
+    }
+    if c1.world != world {
+        set_corner1(mut ctx, ctx.actor_name, world, x, z)
+        ctx.cancel_event = true
+        ctx.reply_text = xb_api.own_str("[claims] Switched world; corner 1 reset to ($x, $z).")
+        return xb_api.HOT_RET_CANCEL
+    }
+    clear_corner1(mut ctx, ctx.actor_name)
+    let rect = rect_from_corners(c1.x, c1.z, x, z)
+    if is_subdivide_mode(ctx, ctx.actor_name) {
+        let .Some(parent) = claim_at(ctx, world, c1.x, c1.z) else {
+            ctx.cancel_event = true
+            ctx.reply_text = xb_api.own_str("[claims] Corner 1 must be inside an existing claim to subdivide.")
+            return xb_api.HOT_RET_CANCEL
+        }
+        let bypass = actor_bypass(ctx)
+        match add_subdivision(mut ctx, parent.id, ctx.actor_name, bypass, rect) {
+            .Ok(updated) => {
+                ctx.cancel_event = true
+                ctx.reply_text = xb_api.own_str(
+                    "[claims] Added subdivision to claim #${updated.id}: (${rect.min_x},${rect.min_z})..(${rect.max_x},${rect.max_z}).",
+                )
+                return xb_api.HOT_RET_CANCEL
+            }
+            .Err(err) => {
+                ctx.cancel_event = true
+                ctx.reply_text = xb_api.own_str("[claims] $err")
+                return xb_api.HOT_RET_CANCEL
+            }
+        }
+    }
+    let as_admin = ctx.actor_op_level >= 2u8 && is_admin_claims_mode(ctx, ctx.actor_name)
+    match create_claim(mut ctx, world, ctx.actor_name, rect, as_admin) {
+        .Ok(rec) => {
+            let area = rect_area(rec.rect)
+            ctx.cancel_event = true
+            if rec.is_admin {
+                ctx.reply_text = xb_api.own_str(
+                    "[claims] Created admin claim #${rec.id} (${rec.rect.min_x},${rec.rect.min_z})..(${rec.rect.max_x},${rec.rect.max_z}), area=$area.",
+                )
+            } else {
+                let rem = remaining_blocks(ctx, ctx.actor_name)
+                ctx.reply_text = xb_api.own_str(
+                    "[claims] Claimed #${rec.id} (${rec.rect.min_x},${rec.rect.min_z})..(${rec.rect.max_x},${rec.rect.max_z}), area=$area blocks. Remaining: $rem.",
+                )
+            }
+            xb_api.HOT_RET_CANCEL
+        }
+        .Err(err) => {
+            ctx.cancel_event = true
+            ctx.reply_text = xb_api.own_str("[claims] $err")
+            xb_api.HOT_RET_CANCEL
+        }
+    }
+}
+
+priv fn handle_inspect_click(mut ctx: xb_api.HotPluginContext) -> i32 {
+    ctx.cancel_event = true
+    match claim_at(ctx, ctx.world_name, ctx.block_x, ctx.block_z) {
+        .Some(rec) => {
+            ctx.reply_text = xb_api.own_str(format_claim_inspect(rec))
+        }
+        .None => {
+            ctx.reply_text = xb_api.own_str("[claims] Unclaimed (${ctx.block_x}, ${ctx.block_z}).")
+        }
+    }
+    xb_api.HOT_RET_CANCEL
+}
+
+priv fn handle_interact(mut ctx: xb_api.HotPluginContext) -> i32 {
+    let held = resolve_held_item(ctx.text_arg, ctx.actor_inventory_snap)
+    if held == "golden_shovel" {
+        return handle_shovel_click(mut ctx)
+    }
+    if held == "stick" {
+        return handle_inspect_click(mut ctx)
+    }
+    if claim_count(ctx) == 0i64 {
+        return xb_api.HOT_RET_ALLOW
+    }
+    if is_ignoring_claims(ctx, ctx.actor_name) {
+        return xb_api.HOT_RET_ALLOW
+    }
+    let block_name = ctx.text_arg
+    let is_container = is_container_block(block_name)
+    let is_inter = !is_container && is_interactable_block(block_name)
+    if !is_container && !is_inter {
+        return xb_api.HOT_RET_ALLOW
+    }
+    let .Some(claim) = claim_at(ctx, ctx.world_name, ctx.block_x, ctx.block_z) else {
+        return xb_api.HOT_RET_ALLOW
+    }
+    if is_container {
+        if has_flag(claim.flags_bits, FLAG_PUBLIC_CONTAINERS) {
+            return xb_api.HOT_RET_ALLOW
+        }
+        if has_trust(claim, ctx.actor_name, TRUST_CONTAINER) {
+            return xb_api.HOT_RET_ALLOW
+        }
+        return deny_action(
+            mut ctx,
+            "claim_container_protected",
+            "[claims] You need Container trust in ${claim.owner_name}'s claim (#${claim.id}).",
+        )
+    }
+    if has_trust(claim, ctx.actor_name, TRUST_ACCESS) {
+        return xb_api.HOT_RET_ALLOW
+    }
+    deny_action(
+        mut ctx,
+        "claim_access_protected",
+        "[claims] You need Access trust in ${claim.owner_name}'s claim (#${claim.id}).",
+    )
+}
+
+priv fn handle_block_edit(mut ctx: xb_api.HotPluginContext) -> i32 {
+    if claim_count(ctx) == 0i64 {
+        return xb_api.HOT_RET_ALLOW
+    }
+    if is_ignoring_claims(ctx, ctx.actor_name) {
+        return xb_api.HOT_RET_ALLOW
+    }
+    let .Some(claim) = claim_at(ctx, ctx.world_name, ctx.block_x, ctx.block_z) else {
+        return xb_api.HOT_RET_ALLOW
+    }
+    if has_trust(claim, ctx.actor_name, TRUST_BUILD) {
+        return xb_api.HOT_RET_ALLOW
+    }
+    deny_action(
+        mut ctx,
+        "claim_protected",
+        "[claims] This area is claimed by ${claim.owner_name} (#${claim.id}).",
+    )
+}
+
+priv fn handle_player_damage(mut ctx: xb_api.HotPluginContext) -> i32 {
+    if claim_count(ctx) == 0i64 {
+        return xb_api.HOT_RET_ALLOW
+    }
+    // Only apply claim PvP flag to player-vs-player attacks.
+    if ctx.target_name.is_empty() && ctx.target_id == 0u64 {
+        return xb_api.HOT_RET_ALLOW
+    }
+    if !ctx.target_name.is_empty() && is_ignoring_claims(ctx, ctx.target_name) {
+        return xb_api.HOT_RET_ALLOW
+    }
+    let bx = floor_to_i32(ctx.pos_x)
+    let bz = floor_to_i32(ctx.pos_z)
+    let .Some(claim) = claim_at(ctx, ctx.world_name, bx, bz) else {
+        return xb_api.HOT_RET_ALLOW
+    }
+    if has_flag(claim.flags_bits, FLAG_PVP) {
+        return xb_api.HOT_RET_ALLOW
+    }
+    let msg = "[claims] PvP is disabled in ${claim.owner_name}'s claim (#${claim.id})."
+    if ctx.target_id != 0u64 {
+        ctx.emit_message(ctx.target_id, msg)
+    }
+    deny_action(mut ctx, "claim_pvp_disabled", msg)
+}
+
+/// Pure, deterministic event handler shared by `on_event` and tests.
+pub fn handle_event(mut ctx: xb_api.HotPluginContext) -> i32 {
+    if ctx.event_kind == xb_api.HOT_EVENT_TICK {
+        return xb_api.HOT_RET_ALLOW
+    }
+    ctx.events_handled += 1
+
+    if ctx.event_kind == xb_api.HOT_EVENT_LOAD {
+        load_from_persisted(mut ctx)
+        return xb_api.HOT_RET_ALLOW
+    }
+    if ctx.event_kind == xb_api.HOT_EVENT_RELOAD {
+        ctx.kv.insert(xb_api.own_str(KEY_VERSION), xb_api.own_str(PLUGIN_VERSION))
+        return xb_api.HOT_RET_ALLOW
+    }
+    if ctx.event_kind == xb_api.HOT_EVENT_UNLOAD {
+        return xb_api.HOT_RET_ALLOW
+    }
+    if ctx.event_kind == xb_api.HOT_EVENT_COMMAND {
+        return handle_command(mut ctx)
+    }
+    if ctx.event_kind == xb_api.HOT_EVENT_BLOCK_BREAK || ctx.event_kind == xb_api.HOT_EVENT_BLOCK_PLACE {
+        return handle_block_edit(mut ctx)
+    }
+    if ctx.event_kind == xb_api.HOT_EVENT_PLAYER_INTERACT {
+        return handle_interact(mut ctx)
+    }
+    if ctx.event_kind == xb_api.HOT_EVENT_PLAYER_DAMAGE {
+        return handle_player_damage(mut ctx)
+    }
+    xb_api.HOT_RET_ALLOW
+}

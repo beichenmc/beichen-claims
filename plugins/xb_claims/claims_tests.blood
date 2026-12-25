@@ -1,0 +1,549 @@
+/// Unit, zero-alloc, and VM-fuzz tests for `xb_claims`.
+namespace xb_claims
+
+priv fn new_loaded_ctx() -> xb_api.HotPluginContext {
+    let ctx = xb_api.HotPluginContext.new("xb_claims")
+    ctx.prepare_event(xb_api.HOT_EVENT_LOAD, 0u64, 0u64)
+    let _ = handle_event(mut ctx)
+    ctx
+}
+
+priv fn dispatch_cmd(
+    mut ctx: xb_api.HotPluginContext,
+    tick: u64,
+    actor_id: u64,
+    actor_name: str,
+    op_level: u8,
+    world: str,
+    cmd: str,
+    x: f64,
+    z: f64,
+) -> i32 {
+    ctx.prepare_event(xb_api.HOT_EVENT_COMMAND, tick, 1u64)
+    ctx.actor_id = actor_id
+    ctx.actor_name = xb_api.own_str(actor_name)
+    ctx.actor_op_level = op_level
+    ctx.world_name = xb_api.own_str(world)
+    ctx.text_arg = xb_api.own_str(cmd)
+    ctx.pos_x = x
+    ctx.pos_y = 64.0
+    ctx.pos_z = z
+    handle_event(mut ctx)
+}
+
+priv fn dispatch_interact_op(
+    mut ctx: xb_api.HotPluginContext,
+    tick: u64,
+    actor_id: u64,
+    actor_name: str,
+    op_level: u8,
+    world: str,
+    bx: i32,
+    bz: i32,
+    text_arg: str,
+    inv_snap: str,
+) -> i32 {
+    ctx.prepare_event(xb_api.HOT_EVENT_PLAYER_INTERACT, tick, 1u64)
+    ctx.actor_id = actor_id
+    ctx.actor_name = xb_api.own_str(actor_name)
+    ctx.actor_op_level = op_level
+    ctx.world_name = xb_api.own_str(world)
+    ctx.block_x = bx
+    ctx.block_y = 64
+    ctx.block_z = bz
+    ctx.text_arg = xb_api.own_str(text_arg)
+    ctx.actor_inventory_snap = xb_api.own_str(inv_snap)
+    handle_event(mut ctx)
+}
+
+priv fn dispatch_interact(
+    mut ctx: xb_api.HotPluginContext,
+    tick: u64,
+    actor_id: u64,
+    actor_name: str,
+    world: str,
+    bx: i32,
+    bz: i32,
+    text_arg: str,
+    inv_snap: str,
+) -> i32 {
+    dispatch_interact_op(mut ctx, tick, actor_id, actor_name, 0u8, world, bx, bz, text_arg, inv_snap)
+}
+
+priv fn dispatch_block_break(
+    mut ctx: xb_api.HotPluginContext,
+    tick: u64,
+    actor_name: str,
+    world: str,
+    bx: i32,
+    bz: i32,
+) -> i32 {
+    ctx.prepare_event(xb_api.HOT_EVENT_BLOCK_BREAK, tick, 1u64)
+    ctx.actor_name = xb_api.own_str(actor_name)
+    ctx.world_name = xb_api.own_str(world)
+    ctx.block_x = bx
+    ctx.block_y = 64
+    ctx.block_z = bz
+    handle_event(mut ctx)
+}
+
+priv fn dispatch_block_place(
+    mut ctx: xb_api.HotPluginContext,
+    tick: u64,
+    actor_name: str,
+    world: str,
+    bx: i32,
+    bz: i32,
+) -> i32 {
+    ctx.prepare_event(xb_api.HOT_EVENT_BLOCK_PLACE, tick, 1u64)
+    ctx.actor_name = xb_api.own_str(actor_name)
+    ctx.world_name = xb_api.own_str(world)
+    ctx.block_x = bx
+    ctx.block_y = 64
+    ctx.block_z = bz
+    handle_event(mut ctx)
+}
+
+priv fn dispatch_pvp(
+    mut ctx: xb_api.HotPluginContext,
+    tick: u64,
+    victim_name: str,
+    attacker_id: u64,
+    attacker_name: str,
+    world: str,
+    x: f64,
+    z: f64,
+) -> i32 {
+    ctx.prepare_event(xb_api.HOT_EVENT_PLAYER_DAMAGE, tick, 2u64)
+    ctx.actor_id = 1u64
+    ctx.actor_name = xb_api.own_str(victim_name)
+    ctx.target_id = attacker_id
+    ctx.target_name = xb_api.own_str(attacker_name)
+    ctx.world_name = xb_api.own_str(world)
+    ctx.pos_x = x
+    ctx.pos_y = 64.0
+    ctx.pos_z = z
+    handle_event(mut ctx)
+}
+
+test "abi_version and sentinel on_event handle match HOT_ABI_VERSION" {
+    assert abi_version() == xb_api.HOT_ABI_VERSION
+    assert on_event(0u64) == xb_api.HOT_ABI_VERSION.cast_signed()
+}
+
+test "floor_div_16 handles positive zero and negative block coordinates" {
+    assert floor_div_16(0) == 0
+    assert floor_div_16(15) == 0
+    assert floor_div_16(16) == 1
+    assert floor_div_16(-1) == -1
+    assert floor_div_16(-16) == -1
+    assert floor_div_16(-17) == -2
+    let r = rect_from_chunk(-1, -1)
+    assert r.min_x == -16 && r.max_x == -1
+    assert r.min_z == -16 && r.max_z == -1
+    assert rect_area(r) == 256i64
+}
+
+test "chunk claim radius claim overlap rejection and abandon refund" {
+    let ctx = new_loaded_ctx()
+
+    // Claim current chunk at (-5, 20) -> chunk (-1, 1) -> x:-16..-1, z:16..31 (256 blocks)
+    assert dispatch_cmd(mut ctx, 1u64, 1u64, "Alice", 0u8, "minecraft:overworld", "/claim", -5.2, 20.8) == xb_api.HOT_RET_CANCEL
+    assert ctx.handled_command && ctx.cancel_event
+    assert claim_count(ctx) == 1i64
+    assert used_blocks(ctx, "Alice") == 256i64
+    assert remaining_blocks(ctx, "Alice") == 744i64
+    assert ctx.reply_text.contains("Claimed #1")
+    assert claim_at(ctx, "minecraft:overworld", -16, 16) is .Some(c) && c.id == 1u64
+    assert claim_at(ctx, "minecraft:overworld", -1, 31) is .Some(c2) && c2.id == 1u64
+    assert claim_at(ctx, "minecraft:overworld", 0, 16).is_none()
+
+    // Overlap rejected
+    assert dispatch_cmd(mut ctx, 2u64, 2u64, "Bob", 0u8, "minecraft:overworld", "/claim", -2.0, 18.0) == xb_api.HOT_RET_CANCEL
+    assert claim_count(ctx) == 1i64
+    assert ctx.reply_text.contains("overlaps")
+
+    // Radius claim (radius 3 -> 7x7 = 49 blocks) in non-overlapping spot
+    assert dispatch_cmd(mut ctx, 3u64, 1u64, "Alice", 0u8, "minecraft:overworld", "/claim 3", 50.0, 50.0) == xb_api.HOT_RET_CANCEL
+    assert claim_count(ctx) == 2i64
+    assert used_blocks(ctx, "Alice") == 305i64
+    assert remaining_blocks(ctx, "Alice") == 695i64
+
+    // Claims list preserves original display case and shows budget
+    assert dispatch_cmd(mut ctx, 4u64, 1u64, "Alice", 0u8, "minecraft:overworld", "/claimslist", 0.0, 0.0) == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("Alice: 2 claim(s)")
+    assert ctx.reply_text.contains("used=305")
+    assert ctx.reply_text.contains("remaining=695")
+
+    // Bob cannot abandon Alice's claim
+    assert dispatch_cmd(mut ctx, 5u64, 2u64, "Bob", 0u8, "minecraft:overworld", "/unclaim", -5.0, 20.0) == xb_api.HOT_RET_CANCEL
+    assert claim_count(ctx) == 2i64
+    assert ctx.reply_text.contains("do not own")
+
+    // Alice abandons chunk claim #1 -> refunded 256 blocks
+    assert dispatch_cmd(mut ctx, 6u64, 1u64, "Alice", 0u8, "minecraft:overworld", "/abandonclaim", -5.0, 20.0) == xb_api.HOT_RET_CANCEL
+    assert claim_count(ctx) == 1i64
+    assert claim_at(ctx, "minecraft:overworld", -5, 20).is_none()
+    assert remaining_blocks(ctx, "Alice") == 951i64
+
+    // Alice abandons all remaining claims -> refunded 49 blocks
+    assert dispatch_cmd(mut ctx, 7u64, 1u64, "Alice", 0u8, "minecraft:overworld", "/abandonallclaims", 0.0, 0.0) == xb_api.HOT_RET_CANCEL
+    assert claim_count(ctx) == 0i64
+    assert remaining_blocks(ctx, "Alice") == 1000i64
+}
+
+test "two-corner golden shovel claim min size budget and stick inspect" {
+    let ctx = new_loaded_ctx()
+
+    // Inspect unclaimed block with stick
+    assert dispatch_interact(mut ctx, 1u64, 1u64, "Alice", "world", 10, 10, "minecraft:stick", "") == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("Unclaimed")
+
+    // Golden shovel too small (3x3) rejected
+    assert dispatch_interact(mut ctx, 2u64, 1u64, "Alice", "world", 0, 0, "minecraft:golden_shovel", "") == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("Corner 1")
+    assert dispatch_interact(mut ctx, 3u64, 1u64, "Alice", "world", 2, 2, "minecraft:golden_shovel", "") == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("at least 5x5")
+    assert claim_count(ctx) == 0i64
+
+    // Valid 10x10 claim via inventory snapshot selected slot
+    let shovel_snap = "sel=2;0:minecraft:stone:8:0:0;2:minecraft:golden_shovel:1:0:32"
+    assert dispatch_interact(mut ctx, 4u64, 1u64, "Alice", "world", 0, 0, "minecraft:grass_block", shovel_snap) == xb_api.HOT_RET_CANCEL
+    assert dispatch_interact(mut ctx, 5u64, 1u64, "Alice", "world", 9, 9, "minecraft:grass_block", shovel_snap) == xb_api.HOT_RET_CANCEL
+    assert claim_count(ctx) == 1i64
+    assert used_blocks(ctx, "Alice") == 100i64
+
+    // Inspect claimed block with stick via inventory snapshot
+    let stick_snap = "sel=0;0:minecraft:stick:1:0:0"
+    assert dispatch_interact(mut ctx, 6u64, 2u64, "Bob", "world", 5, 5, "minecraft:stone", stick_snap) == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("Claim #1")
+    assert ctx.reply_text.contains("Owner: Alice")
+    assert ctx.reply_text.contains("100 blocks")
+
+    // Exceeding budget (50x50 = 2500 > 900 remaining) rejected
+    assert dispatch_interact(mut ctx, 7u64, 1u64, "Alice", "world", 100, 100, "minecraft:golden_shovel", "") == xb_api.HOT_RET_CANCEL
+    assert dispatch_interact(mut ctx, 8u64, 1u64, "Alice", "world", 149, 149, "minecraft:golden_shovel", "") == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("Not enough claim blocks")
+    assert claim_count(ctx) == 1i64
+
+    // Cross-world corner 1 resets cleanly instead of creating bogus claim
+    assert dispatch_interact(mut ctx, 9u64, 1u64, "Alice", "world", 200, 200, "minecraft:golden_shovel", "") == xb_api.HOT_RET_CANCEL
+    assert dispatch_interact(mut ctx, 10u64, 1u64, "Alice", "nether", 210, 210, "minecraft:golden_shovel", "") == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("Switched world")
+    assert claim_count(ctx) == 1i64
+}
+
+test "extendclaim symmetrical directional and subdivideclaims" {
+    let ctx = new_loaded_ctx()
+
+    // Create 10x10 claim (0..9, 0..9)
+    assert dispatch_interact(mut ctx, 1u64, 1u64, "Alice", "world", 0, 0, "minecraft:golden_shovel", "") == xb_api.HOT_RET_CANCEL
+    assert dispatch_interact(mut ctx, 2u64, 1u64, "Alice", "world", 9, 9, "minecraft:golden_shovel", "") == xb_api.HOT_RET_CANCEL
+    assert used_blocks(ctx, "Alice") == 100i64
+
+    // Extend symmetrically by 2 -> (-2..11, -2..11) = 14x14 = 196
+    assert dispatch_cmd(mut ctx, 3u64, 1u64, "Alice", 0u8, "world", "/extendclaim 2", 5.0, 5.0) == xb_api.HOT_RET_CANCEL
+    assert used_blocks(ctx, "Alice") == 196i64
+    assert claim_at(ctx, "world", -2, -2) is .Some(c1) && c1.id == 1u64
+    assert claim_at(ctx, "world", 11, 11) is .Some(c2) && c2.id == 1u64
+
+    // Extend east by 5 -> (-2..16, -2..11) = 19x14 = 266 (crosses into chunk 1!)
+    assert dispatch_cmd(mut ctx, 4u64, 1u64, "Alice", 0u8, "world", "/extendclaim 5 east", 5.0, 5.0) == xb_api.HOT_RET_CANCEL
+    assert used_blocks(ctx, "Alice") == 266i64
+    assert claim_at(ctx, "world", 16, 5) is .Some(c3) && c3.id == 1u64
+
+    // Subdivide inside claim
+    assert dispatch_cmd(mut ctx, 5u64, 1u64, "Alice", 0u8, "world", "/subdivideclaims", 5.0, 5.0) == xb_api.HOT_RET_CANCEL
+    assert is_subdivide_mode(ctx, "Alice")
+    assert dispatch_interact(mut ctx, 6u64, 1u64, "Alice", "world", 1, 1, "minecraft:golden_shovel", "") == xb_api.HOT_RET_CANCEL
+    assert dispatch_interact(mut ctx, 7u64, 1u64, "Alice", "world", 4, 4, "minecraft:golden_shovel", "") == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("Added subdivision")
+    assert get_claim(ctx, 1u64) is .Some(c4) && c4.subdivisions.len() == 1u64
+
+    // Overlapping subdivision rejected
+    assert dispatch_interact(mut ctx, 8u64, 1u64, "Alice", "world", 3, 3, "minecraft:golden_shovel", "") == xb_api.HOT_RET_CANCEL
+    assert dispatch_interact(mut ctx, 9u64, 1u64, "Alice", "world", 6, 6, "minecraft:golden_shovel", "") == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("overlaps")
+
+    // Invalid direction rejected
+    assert dispatch_cmd(mut ctx, 10u64, 1u64, "Alice", 0u8, "world", "/extendclaim 2 upward", 5.0, 5.0) == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("Invalid direction")
+}
+
+test "full trust hierarchy public trust and protection enforcement" {
+    let ctx = new_loaded_ctx()
+    assert dispatch_cmd(mut ctx, 1u64, 1u64, "Alice", 0u8, "world", "/claim", 5.0, 5.0) == xb_api.HOT_RET_CANCEL
+
+    // Stranger Bob blocked from breaking, placing, chest, and door
+    assert dispatch_block_break(mut ctx, 2u64, "Bob", "world", 5, 5) == xb_api.HOT_RET_CANCEL
+    assert ctx.cancel_event && ctx.reply_text.contains("Alice")
+    assert dispatch_block_place(mut ctx, 3u64, "Bob", "world", 5, 5) == xb_api.HOT_RET_CANCEL
+    assert dispatch_interact(mut ctx, 4u64, 2u64, "Bob", "world", 5, 5, "minecraft:chest", "") == xb_api.HOT_RET_CANCEL
+    assert dispatch_interact(mut ctx, 5u64, 2u64, "Bob", "world", 5, 5, "minecraft:oak_door", "") == xb_api.HOT_RET_CANCEL
+
+    // Access trust -> allows door, denies chest and break
+    assert dispatch_cmd(mut ctx, 6u64, 1u64, "Alice", 0u8, "world", "/accesstrust Bob", 5.0, 5.0) == xb_api.HOT_RET_CANCEL
+    assert dispatch_interact(mut ctx, 7u64, 2u64, "Bob", "world", 5, 5, "minecraft:oak_door", "") == xb_api.HOT_RET_ALLOW
+    assert dispatch_interact(mut ctx, 8u64, 2u64, "Bob", "world", 5, 5, "minecraft:chest", "") == xb_api.HOT_RET_CANCEL
+    assert dispatch_block_break(mut ctx, 9u64, "Bob", "world", 5, 5) == xb_api.HOT_RET_CANCEL
+
+    // Container trust -> allows door & chest, denies break
+    assert dispatch_cmd(mut ctx, 10u64, 1u64, "Alice", 0u8, "world", "/containertrust Bob", 5.0, 5.0) == xb_api.HOT_RET_CANCEL
+    assert dispatch_interact(mut ctx, 11u64, 2u64, "Bob", "world", 5, 5, "minecraft:chest", "") == xb_api.HOT_RET_ALLOW
+    assert dispatch_block_break(mut ctx, 12u64, "Bob", "world", 5, 5) == xb_api.HOT_RET_CANCEL
+
+    // Build trust -> allows break & place, cannot manage trusts
+    assert dispatch_cmd(mut ctx, 13u64, 1u64, "Alice", 0u8, "world", "/trust Bob", 5.0, 5.0) == xb_api.HOT_RET_CANCEL
+    assert dispatch_block_break(mut ctx, 14u64, "Bob", "world", 5, 5) == xb_api.HOT_RET_ALLOW
+    assert dispatch_block_place(mut ctx, 15u64, "Bob", "world", 5, 5) == xb_api.HOT_RET_ALLOW
+    assert dispatch_cmd(mut ctx, 16u64, 2u64, "Bob", 0u8, "world", "/trust Carol", 5.0, 5.0) == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("do not have permission")
+
+    // Permission trust -> Bob can now grant trust to Carol
+    assert dispatch_cmd(mut ctx, 17u64, 1u64, "Alice", 0u8, "world", "/permissiontrust Bob", 5.0, 5.0) == xb_api.HOT_RET_CANCEL
+    assert dispatch_cmd(mut ctx, 18u64, 2u64, "Bob", 0u8, "world", "/accesstrust Carol", 5.0, 5.0) == xb_api.HOT_RET_CANCEL
+    assert dispatch_interact(mut ctx, 19u64, 3u64, "Carol", "world", 5, 5, "minecraft:lever", "") == xb_api.HOT_RET_ALLOW
+
+    // Public access trust lets Dave open doors
+    assert dispatch_cmd(mut ctx, 20u64, 1u64, "Alice", 0u8, "world", "/accesstrust public", 5.0, 5.0) == xb_api.HOT_RET_CANCEL
+    assert dispatch_interact(mut ctx, 21u64, 4u64, "Dave", "world", 5, 5, "minecraft:stone_button", "") == xb_api.HOT_RET_ALLOW
+    assert dispatch_interact(mut ctx, 22u64, 4u64, "Dave", "world", 5, 5, "minecraft:chest", "") == xb_api.HOT_RET_CANCEL
+
+    // /trustlist shows public and trusted players
+    assert dispatch_cmd(mut ctx, 23u64, 1u64, "Alice", 0u8, "world", "/trustlist", 5.0, 5.0) == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("public=Access")
+    assert ctx.reply_text.contains("Bob=Permission")
+    assert ctx.reply_text.contains("Carol=Access")
+
+    // /untrust revokes Bob and public
+    assert dispatch_cmd(mut ctx, 24u64, 1u64, "Alice", 0u8, "world", "/untrust Bob", 5.0, 5.0) == xb_api.HOT_RET_CANCEL
+    assert dispatch_cmd(mut ctx, 25u64, 1u64, "Alice", 0u8, "world", "/untrust public", 5.0, 5.0) == xb_api.HOT_RET_CANCEL
+    assert dispatch_block_break(mut ctx, 26u64, "Bob", "world", 5, 5) == xb_api.HOT_RET_CANCEL
+    assert dispatch_interact(mut ctx, 27u64, 4u64, "Dave", "world", 5, 5, "minecraft:stone_button", "") == xb_api.HOT_RET_CANCEL
+}
+
+test "claim flags pvp public-containers and explosions" {
+    let ctx = new_loaded_ctx()
+    assert dispatch_cmd(mut ctx, 1u64, 1u64, "Alice", 0u8, "world", "/claim", 5.0, 5.0) == xb_api.HOT_RET_CANCEL
+
+    // Default pvp=false cancels PvP inside claim, allows outside claim, allows non-PvP damage
+    assert dispatch_pvp(mut ctx, 2u64, "Alice", 2u64, "Bob", "world", 5.0, 5.0) == xb_api.HOT_RET_CANCEL
+    assert ctx.cancel_event && ctx.cancel_reason == "claim_pvp_disabled"
+    assert dispatch_pvp(mut ctx, 3u64, "Alice", 2u64, "Bob", "world", 50.0, 50.0) == xb_api.HOT_RET_ALLOW
+    assert dispatch_pvp(mut ctx, 4u64, "Alice", 0u64, "", "world", 5.0, 5.0) == xb_api.HOT_RET_ALLOW
+
+    // Non-owner cannot change flag
+    assert dispatch_cmd(mut ctx, 5u64, 2u64, "Bob", 0u8, "world", "/claimflag pvp true", 5.0, 5.0) == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("Only the claim owner")
+
+    // Owner enables pvp and public-containers
+    assert dispatch_cmd(mut ctx, 6u64, 1u64, "Alice", 0u8, "world", "/claimflag pvp true", 5.0, 5.0) == xb_api.HOT_RET_CANCEL
+    assert dispatch_pvp(mut ctx, 7u64, "Alice", 2u64, "Bob", "world", 5.0, 5.0) == xb_api.HOT_RET_ALLOW
+    assert dispatch_cmd(mut ctx, 8u64, 1u64, "Alice", 0u8, "world", "/claimflag public-containers true", 5.0, 5.0) == xb_api.HOT_RET_CANCEL
+    assert dispatch_interact(mut ctx, 9u64, 2u64, "Bob", "world", 5, 5, "minecraft:barrel", "") == xb_api.HOT_RET_ALLOW
+
+    // Remaining flags toggle properly
+    assert dispatch_cmd(mut ctx, 10u64, 1u64, "Alice", 0u8, "world", "/claimflag explosions true", 5.0, 5.0) == xb_api.HOT_RET_CANCEL
+    assert dispatch_cmd(mut ctx, 11u64, 1u64, "Alice", 0u8, "world", "/claimflag fire-spread true", 5.0, 5.0) == xb_api.HOT_RET_CANCEL
+    assert dispatch_cmd(mut ctx, 12u64, 1u64, "Alice", 0u8, "world", "/claimflag mob-griefing true", 5.0, 5.0) == xb_api.HOT_RET_CANCEL
+    assert get_claim(ctx, 1u64) is .Some(c)
+        && has_flag(c.flags_bits, FLAG_EXPLOSIONS)
+        && has_flag(c.flags_bits, FLAG_FIRE_SPREAD)
+        && has_flag(c.flags_bits, FLAG_MOB_GRIEFING)
+        && has_flag(c.flags_bits, FLAG_PVP)
+        && has_flag(c.flags_bits, FLAG_PUBLIC_CONTAINERS)
+}
+
+test "admincommands ignoreclaims adminclaims adjustbonusclaimblocks" {
+    let ctx = new_loaded_ctx()
+
+    // Non-ops denied
+    assert dispatch_cmd(mut ctx, 1u64, 1u64, "Alice", 0u8, "world", "/ignoreclaims", 0.0, 0.0) == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("Permission denied")
+    assert dispatch_cmd(mut ctx, 2u64, 1u64, "Alice", 0u8, "world", "/adminclaims", 0.0, 0.0) == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("Permission denied")
+    assert dispatch_cmd(mut ctx, 3u64, 1u64, "Alice", 0u8, "world", "/adjustbonusclaimblocks Bob 500", 0.0, 0.0) == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("Permission denied")
+
+    // Admin claims mode bypasses budget (60x60 = 3600 > 1000)
+    assert dispatch_cmd(mut ctx, 4u64, 9u64, "Mod", 2u8, "world", "/adminclaims", 0.0, 0.0) == xb_api.HOT_RET_CANCEL
+    assert is_admin_claims_mode(ctx, "Mod")
+    assert dispatch_interact_op(mut ctx, 5u64, 9u64, "Mod", 2u8, "world", 0, 0, "minecraft:golden_shovel", "") == xb_api.HOT_RET_CANCEL
+    assert dispatch_interact_op(mut ctx, 6u64, 9u64, "Mod", 2u8, "world", 59, 59, "minecraft:golden_shovel", "") == xb_api.HOT_RET_CANCEL
+    assert claim_count(ctx) == 1i64
+    assert get_claim(ctx, 1u64) is .Some(ac) && ac.is_admin && ac.owner_name == "Admin"
+
+    // Regular player blocked inside admin claim; /ignoreclaims lets op bypass
+    assert dispatch_block_break(mut ctx, 7u64, "Alice", "world", 10, 10) == xb_api.HOT_RET_CANCEL
+    assert dispatch_block_break(mut ctx, 8u64, "Mod", "world", 10, 10) == xb_api.HOT_RET_CANCEL
+    assert dispatch_cmd(mut ctx, 9u64, 9u64, "Mod", 2u8, "world", "/ignoreclaims", 0.0, 0.0) == xb_api.HOT_RET_CANCEL
+    assert ignore_count(ctx) == 1i64
+    assert dispatch_block_break(mut ctx, 10u64, "Mod", "world", 10, 10) == xb_api.HOT_RET_ALLOW
+    assert dispatch_pvp(mut ctx, 11u64, "Alice", 9u64, "Mod", "world", 10.0, 10.0) == xb_api.HOT_RET_ALLOW
+    assert dispatch_cmd(mut ctx, 12u64, 9u64, "Mod", 2u8, "world", "/ignoreclaims", 0.0, 0.0) == xb_api.HOT_RET_CANCEL
+    assert ignore_count(ctx) == 0i64
+
+    // Adjust bonus blocks grants Bob enough for a 40x40 = 1600 block claim
+    assert dispatch_cmd(mut ctx, 13u64, 9u64, "Mod", 2u8, "world", "/adjustbonusclaimblocks Bob 700", 0.0, 0.0) == xb_api.HOT_RET_CANCEL
+    assert get_bonus_blocks(ctx, "Bob") == 700i64
+    assert remaining_blocks(ctx, "Bob") == 1700i64
+    assert dispatch_interact(mut ctx, 14u64, 2u64, "Bob", "world", 100, 100, "minecraft:golden_shovel", "") == xb_api.HOT_RET_CANCEL
+    assert dispatch_interact(mut ctx, 15u64, 2u64, "Bob", "world", 139, 139, "minecraft:golden_shovel", "") == xb_api.HOT_RET_CANCEL
+    assert claim_count(ctx) == 2i64
+    assert remaining_blocks(ctx, "Bob") == 100i64
+}
+
+test "persistence roundtrip on fresh load and live hot-reload preservation" {
+    let ctx = new_loaded_ctx()
+    assert dispatch_cmd(mut ctx, 1u64, 9u64, "Admin", 2u8, "minecraft:overworld", "/adjustbonusclaimblocks Alice 400", 0.0, 0.0) == xb_api.HOT_RET_CANCEL
+    assert dispatch_cmd(mut ctx, 2u64, 1u64, "Alice", 0u8, "minecraft:overworld", "/claim", -20.0, 40.0) == xb_api.HOT_RET_CANCEL
+    assert dispatch_cmd(mut ctx, 3u64, 1u64, "Alice", 0u8, "minecraft:overworld", "/containertrust Bob", -20.0, 40.0) == xb_api.HOT_RET_CANCEL
+    assert dispatch_cmd(mut ctx, 4u64, 1u64, "Alice", 0u8, "minecraft:overworld", "/claimflag pvp true", -20.0, 40.0) == xb_api.HOT_RET_CANCEL
+
+    // Hot-reload preserves live state verbatim
+    ctx.reload_count += 1u64
+    ctx.prepare_event(xb_api.HOT_EVENT_RELOAD, 5u64, 2u64)
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert claim_count(ctx) == 1i64
+    assert get_bonus_blocks(ctx, "Alice") == 400i64
+    assert ctx.kv.get_view(KEY_VERSION) is .Some(v) && v == PLUGIN_VERSION
+
+    // Simulate full server restart by copying persisted_data into a brand-new context
+    let fresh = xb_api.HotPluginContext.new("xb_claims")
+    let pkeys = xb_api.own_str_vec(ctx.persisted_data.keys_view())
+    for i in 0..pkeys.len() {
+        let k = pkeys[i]
+        if ctx.get_persisted_data(k) is .Some(val) {
+            fresh.persisted_data.insert(xb_api.own_str(k), xb_api.own_str(val))
+        }
+    }
+    fresh.prepare_event(xb_api.HOT_EVENT_LOAD, 0u64, 0u64)
+    assert handle_event(mut fresh) == xb_api.HOT_RET_ALLOW
+    assert claim_count(fresh) == 1i64
+    assert get_bonus_blocks(fresh, "Alice") == 400i64
+    assert remaining_blocks(fresh, "Alice") == 1144i64
+    assert claim_at(fresh, "minecraft:overworld", -20, 40) is .Some(restored)
+        && restored.owner_name == "Alice"
+        && has_flag(restored.flags_bits, FLAG_PVP)
+        && has_trust(restored, "Bob", TRUST_CONTAINER)
+        && !has_trust(restored, "Bob", TRUST_BUILD)
+    assert peek_next_id(fresh) == 2u64
+
+    // Delete removes persisted data on restart
+    assert dispatch_cmd(mut fresh, 1u64, 1u64, "Alice", 0u8, "minecraft:overworld", "/unclaim", -20.0, 40.0) == xb_api.HOT_RET_CANCEL
+    let fresh2 = xb_api.HotPluginContext.new("xb_claims")
+    let pkeys2 = xb_api.own_str_vec(fresh.persisted_data.keys_view())
+    for i in 0..pkeys2.len() {
+        let k = pkeys2[i]
+        if fresh.get_persisted_data(k) is .Some(val) {
+            fresh2.persisted_data.insert(xb_api.own_str(k), xb_api.own_str(val))
+        }
+    }
+    fresh2.prepare_event(xb_api.HOT_EVENT_LOAD, 0u64, 0u64)
+    assert handle_event(mut fresh2) == xb_api.HOT_RET_ALLOW
+    assert claim_count(fresh2) == 0i64
+    assert get_bonus_blocks(fresh2, "Alice") == 400i64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_idle_event_zero_alloc(mut ctx: xb_api.HotPluginContext) -> i32 {
+    handle_event(mut ctx)
+}
+
+test "idle tick and zero-claim protection hooks allocate zero bytes" {
+    let ctx = new_loaded_ctx()
+
+    ctx.prepare_event(xb_api.HOT_EVENT_TICK, 1u64, 1u64)
+    assert run_idle_event_zero_alloc(mut ctx) == xb_api.HOT_RET_ALLOW
+
+    ctx.prepare_event(xb_api.HOT_EVENT_BLOCK_BREAK, 2u64, 1u64)
+    ctx.actor_name = "Alice"
+    ctx.block_x = 10
+    ctx.block_z = 10
+    assert run_idle_event_zero_alloc(mut ctx) == xb_api.HOT_RET_ALLOW
+
+    ctx.prepare_event(xb_api.HOT_EVENT_BLOCK_PLACE, 3u64, 1u64)
+    ctx.actor_name = "Alice"
+    ctx.block_x = 10
+    ctx.block_z = 10
+    assert run_idle_event_zero_alloc(mut ctx) == xb_api.HOT_RET_ALLOW
+
+    ctx.prepare_event(xb_api.HOT_EVENT_PLAYER_DAMAGE, 4u64, 2u64)
+    ctx.actor_name = "Alice"
+    ctx.target_name = "Bob"
+    ctx.target_id = 2u64
+    assert run_idle_event_zero_alloc(mut ctx) == xb_api.HOT_RET_ALLOW
+}
+
+priv fn run_claims_fuzz_ops(ops: [u8]) -> (i64, i64, u64) {
+    let ctx = new_loaded_ctx()
+    for idx in 0u64..ops.len() {
+        let step = idx + 1u64
+        let b = ops[idx].to_u64()
+        let op = b % 9u64
+        let actor_idx = (b / 9u64) % 3u64
+        let actor = if actor_idx == 0u64 {
+            "Alice"
+        } else if actor_idx == 1u64 {
+            "Bob"
+        } else {
+            "Carol"
+        }
+        let cx = ((b / 27u64) % 4u64).to_i32() - 1
+        let cz = ((b / 108u64) % 2u64).to_i32()
+        let px = (cx * 16 + 4).to_f64()
+        let pz = (cz * 16 + 4).to_f64()
+
+        if op == 0u64 {
+            let _ = dispatch_cmd(mut ctx, step, actor_idx + 1u64, actor, 0u8, "world", "/claim", px, pz)
+        } else if op == 1u64 {
+            let _ = dispatch_cmd(mut ctx, step, actor_idx + 1u64, actor, 0u8, "world", "/unclaim", px, pz)
+        } else if op == 2u64 {
+            let _ = dispatch_cmd(mut ctx, step, actor_idx + 1u64, actor, 0u8, "world", "/trust Bob", px, pz)
+        } else if op == 3u64 {
+            let _ = dispatch_cmd(mut ctx, step, actor_idx + 1u64, actor, 0u8, "world", "/untrust Bob", px, pz)
+        } else if op == 4u64 {
+            let _ = dispatch_cmd(mut ctx, step, actor_idx + 1u64, actor, 0u8, "world", "/claimflag pvp true", px, pz)
+        } else if op == 5u64 {
+            let ret = dispatch_block_break(mut ctx, step, actor, "world", cx * 16 + 4, cz * 16 + 4)
+            if claim_at(ctx, "world", cx * 16 + 4, cz * 16 + 4) is .Some(c) {
+                let allowed = has_trust(c, actor, TRUST_BUILD)
+                assert (ret == xb_api.HOT_RET_ALLOW) == allowed
+            } else {
+                assert ret == xb_api.HOT_RET_ALLOW
+            }
+        } else if op == 6u64 {
+            let ret = dispatch_interact(mut ctx, step, actor_idx + 1u64, actor, "world", cx * 16 + 4, cz * 16 + 4, "minecraft:chest", "")
+            if claim_at(ctx, "world", cx * 16 + 4, cz * 16 + 4) is .Some(c) {
+                let allowed = has_flag(c.flags_bits, FLAG_PUBLIC_CONTAINERS) || has_trust(c, actor, TRUST_CONTAINER)
+                assert (ret == xb_api.HOT_RET_ALLOW) == allowed
+            } else {
+                assert ret == xb_api.HOT_RET_ALLOW
+            }
+        } else if op == 7u64 {
+            let _ = dispatch_cmd(mut ctx, step, actor_idx + 1u64, actor, 0u8, "world", "/abandonallclaims", px, pz)
+        } else {
+            let before = claim_count(ctx)
+            ctx.prepare_event(xb_api.HOT_EVENT_RELOAD, step, 3u64)
+            assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+            assert claim_count(ctx) == before
+        }
+
+        // Invariant: claim_count matches total used blocks >= 0 and non-negative count
+        assert claim_count(ctx) >= 0i64
+        let used_sum = used_blocks(ctx, "Alice") + used_blocks(ctx, "Bob") + used_blocks(ctx, "Carol")
+        assert used_sum >= 0i64
+        assert remaining_blocks(ctx, "Alice") >= 0i64
+        assert remaining_blocks(ctx, "Bob") >= 0i64
+        assert remaining_blocks(ctx, "Carol") >= 0i64
+    }
+    (claim_count(ctx), used_blocks(ctx, "Alice"), ctx.events_handled)
+}
+
+test "fuzz xb_claims claim trust protection and reload invariants" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let ops = random.bytes(64u64)
+    let r1 = run_claims_fuzz_ops(ops.view_of())
+    let r2 = run_claims_fuzz_ops(ops.view_of())
+    assert r1 == r2
+}

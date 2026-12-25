@@ -1,38 +1,31 @@
-# beichen-claims
+# Beichen Claims
 
-Independent Rust/WASM land-claiming plugin for BeichenMC with GriefPrevention-compatible commands, O(1) spatial chunk indexing, playtime-accrued claim blocks, hierarchical trust levels, per-claim flags, and particle border visualization.
+Native Blood land claiming and protection plugin for BeichenMC with trust tiers, subdivisions, and claim flags.
 
-Target runtime: **BeichenMC `v0.3.0-mc26.4`** (`beichenmc:plugin@0.14.0` WIT / `wasm32-wasip2`).
+**v1.0.0-alpha.1 · BeichenMC v1.0.0-alpha.1 · Linux x86_64 · MIT**
 
-## Features
+Protects player land claims against unauthorized breaks, placements, interactions, and damage with bonus claim blocks, admin claims, subdivisions, and per-claim flags (`pvp`, `explosions`, `fire-spread`, `mob-griefing`, `public-containers`).
 
-- **Two-Corner & Chunk Claiming**: Right-click two corners with the claim tool (default `minecraft:golden_shovel`) or run `/claim` to claim the current 16x16 chunk.
-- **Claim Management**: `/unclaim`, `/abandonclaim`, `/abandonallclaims`, `/claimslist`, `/subdivideclaims`, `/extendclaim <blocks>`.
-- **Playtime-Accrued Claim Blocks**: Configurable initial blocks, blocks per hour, cap, and admin adjustments via `/adjustbonusclaimblocks <player> <delta>`.
-- **Hierarchical Trust**: `/trust` (Build), `/accesstrust`, `/containertrust`, `/permissiontrust`, `/untrust`, `/trustlist` (supports individual players and `public`).
-- **Per-Claim Flags**: `/claimflag <pvp|explosions|fire-spread|mob-griefing|public-containers> <true|false>`.
-- **Admin Tools & Inspection**: `/ignoreclaims`, `/adminclaims`, and right-click with the inspect tool (default `minecraft:stick`) for claim info + particle border visualization.
-- **Performance Gate**: O(1) `(world, cx, cz)` chunk index for all hot `BlockBreak`, `BlockPlace`, `PlayerInteract`, `Explode`, and `EntityDamage` events.
+Commands: `/claim [radius]`, `/extendclaim`, `/unclaim`, `/abandonclaim`, `/abandonallclaims`, `/claimslist`, `/subdivideclaims`, `/adminclaims`, `/ignoreclaims`, `/adjustbonusclaimblocks`, `/claimflag`, `/trust`, `/accesstrust`, `/containertrust`, `/permissiontrust`, `/untrust`, `/trustlist`.
 
-## Build
+Native package: `xb_claims` (live-reloadable, `caps: []`).
 
-```bash
-rustup target add wasm32-wasip2
-cargo build --release -p claims --target wasm32-wasip2
+## Install
+
+Download `xb_claims.so` and `SHA256SUMS` from the [alpha release](https://github.com/beichenmc/beichen-claims/releases/tag/v1.0.0-alpha.1). Run `sha256sum -c SHA256SUMS` in the download directory. With the server stopped, copy the verified libraries into `plugins/` and start BeichenMC with `--plugin-dir ./plugins`. Replace files with the same names rather than loading duplicate copies.
+
+Native plugins run in the server process. Only load trusted code. Back up your data and test in a separate server directory before migrating; this alpha does not guarantee feature or data compatibility with [Rust/WASM v0.5](https://github.com/beichenmc/beichen-claims/tree/rust-v0.5).
+
+## Build and test
+
+Install [Blood 0.0.23](https://github.com/anomalyco/blood/releases/tag/v0.0.23), Clang 16+ and GNU binutils. From the repository root:
+
+```sh
+./build.sh
 ```
 
-Output component: `target/wasm32-wasip2/release/claims.wasm`
-
-### Host Unit Tests (`claims-core`)
-
-```bash
-cargo test --target x86_64-pc-windows-gnu -p claims-core
-```
+This checks and tests the workspace, then writes the native libraries and checksums to `dist/`. The [BeichenMC SDK snapshot](https://github.com/beichenmc/beichenmc/tree/e2c9d90a37ef1d018fd225722fb59e318aa90fee/pkg/xb_api) is included in `vendor/` with `xb_math`. No engine checkout or Rust toolchain is required.
 
 ## Interoperability Notice
 
-This is an independent Rust implementation built for BeichenMC. No upstream source code is copied or bundled. Not affiliated with or endorsed by GriefPrevention, Lands, or their authors.
-
-## License
-
-MIT License (see `LICENSE`).
+This is an independent Blood implementation for BeichenMC. No third-party plugin source is bundled. Command and protocol names identify compatibility only; no affiliation or endorsement is implied.

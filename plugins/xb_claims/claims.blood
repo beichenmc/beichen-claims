@@ -1,0 +1,1505 @@
+/// Data model, spatial chunk index, trust hierarchy, claim flags, budget math,
+/// and persistence helpers for `xb_claims`.
+///
+/// All persistent state lives in `HotPluginContext` (`kv`, `lists`, `flags`,
+/// `counters`, `persisted_data`) so claims, trusts, flags, and bonus blocks
+/// survive live `/xreload` swaps verbatim and persist via `SavePluginData` /
+/// `DeletePluginData`. Every string stored into `ctx` is wrapped with
+/// `xb_api.own_str(...)` so unloading a `.so` never leaves dangling pointers.
+namespace xb_claims
+
+pub const PLUGIN_VERSION: str = "1.0.0-alpha.1"
+
+// Default balance and sizing parameters.
+pub const DEFAULT_INITIAL_BLOCKS: i64 = 1000i64
+pub const MIN_CLAIM_WIDTH: i64 = 5i64
+pub const MIN_CLAIM_AREA: i64 = 25i64
+pub const MAX_CLAIM_RADIUS: i64 = 256i64
+pub const MAX_CLAIMS_PER_PLAYER: u64 = 64u64
+pub const MAX_EXTEND_BLOCKS: i64 = 256i64
+
+// Hierarchical trust levels (higher implies all lower levels).
+pub const TRUST_NONE: u8 = 0u8
+pub const TRUST_ACCESS: u8 = 1u8
+pub const TRUST_CONTAINER: u8 = 2u8
+pub const TRUST_BUILD: u8 = 3u8
+pub const TRUST_PERMISSION: u8 = 4u8
+
+// Bitmask flags for `ClaimRecord.flags_bits`.
+pub const FLAG_PVP: u32 = 1u32
+pub const FLAG_EXPLOSIONS: u32 = 2u32
+pub const FLAG_FIRE_SPREAD: u32 = 4u32
+pub const FLAG_MOB_GRIEFING: u32 = 8u32
+pub const FLAG_PUBLIC_CONTAINERS: u32 = 16u32
+pub const DEFAULT_FLAGS_BITS: u32 = 0u32
+
+// Short persistent state keys (<= 23 bytes for SSO inline lookups).
+pub const KEY_VERSION: str = "clm:version"
+pub const KEY_NEXT_ID: str = "clm:next_id"
+pub const KEY_CLAIM_COUNT: str = "clm:count"
+pub const KEY_IGNORE_COUNT: str = "clm:ign_cnt"
+pub const KEY_ALL_IDS: str = "clm:all_ids"
+pub const KEY_META_IDS: str = "clm:meta:ids"
+pub const KEY_META_NEXT: str = "clm:meta:next"
+pub const KEY_META_PLAYERS: str = "clm:meta:plrs"
+
+/// Inclusive 2D axis-aligned rectangle `(min_x..=max_x, min_z..=max_z)`.
+@derive(Copy, Eq, Show)
+pub struct ClaimRect {
+    pub min_x: i32,
+    pub max_x: i32,
+    pub min_z: i32,
+    pub max_z: i32,
+}
+
+/// Trust assignment entry preserving original player display name.
+@derive(Eq, Show)
+pub struct TrustEntry {
+    pub lower_name: str,
+    pub display_name: str,
+    pub level: u8,
+}
+
+/// Full decoded claim record.
+@derive(Show)
+pub struct ClaimRecord {
+    pub id: u64,
+    pub world: str,
+    pub owner_lower: str,
+    pub owner_name: str,
+    pub is_admin: bool,
+    pub rect: ClaimRect,
+    pub flags_bits: u32,
+    pub public_trust: u8,
+    pub trusts: Vec<TrustEntry>,
+    pub subdivisions: Vec<ClaimRect>,
+}
+
+/// Pending first corner selection for the two-corner claim tool.
+@derive(Eq, Show)
+pub struct CornerSelection {
+    pub world: str,
+    pub x: i32,
+    pub z: i32,
+}
+
+/// ASCII-lowercases `s` (leaves non-ASCII bytes unchanged).
+pub fn to_ascii_lower(s: str) -> str {
+    let n = s.len()
+    let b = std.bytes.Bytes.with_capacity(n)
+    for i in 0..n {
+        let ch = s.byte(i)
+        if ch >= 65u8 && ch <= 90u8 {
+            b.push_byte(ch + 32u8)
+        } else {
+            b.push_byte(ch)
+        }
+    }
+    b.into_str_lossy()
+}
+
+/// Strips delimiter characters that are reserved by claim record encoding.
+pub fn sanitize_token(s: str) -> str {
+    let trimmed = s.trim()
+    let n = trimmed.len()
+    let b = std.bytes.Bytes.with_capacity(n)
+    for i in 0..n {
+        let ch = trimmed.byte(i)
+        if ch == 124u8 || ch == 44u8 || ch == 59u8 || ch == 58u8 || ch == 10u8 || ch == 13u8 {
+            b.push_byte(95u8)
+        } else {
+            b.push_byte(ch)
+        }
+    }
+    b.into_str_lossy()
+}
+
+/// Sanitizes world identifiers while keeping `:` (e.g. `minecraft:overworld`).
+pub fn sanitize_world(s: str) -> str {
+    let trimmed = s.trim()
+    let raw = if trimmed.is_empty() { "world" } else { trimmed }
+    let n = raw.len()
+    let b = std.bytes.Bytes.with_capacity(n)
+    for i in 0..n {
+        let ch = raw.byte(i)
+        if ch == 124u8 || ch == 44u8 || ch == 59u8 || ch == 10u8 || ch == 13u8 {
+            b.push_byte(95u8)
+        } else {
+            b.push_byte(ch)
+        }
+    }
+    b.into_str_lossy()
+}
+
+/// Floors a floating-point coordinate to `i32` block coordinate.
+pub fn floor_to_i32(v: f64) -> i32 {
+    let t = v.to_i64()
+    if v < t.to_f64() {
+        (t - 1i64).to_i32()
+    } else {
+        t.to_i32()
+    }
+}
+
+/// Exact integer floor division by 16 for chunk coordinates (handles negatives).
+pub fn floor_div_16(v: i32) -> i32 {
+    let x = v.to_i64()
+    if x >= 0i64 {
+        (x / 16i64).to_i32()
+    } else {
+        ((x - 15i64) / 16i64).to_i32()
+    }
+}
+
+/// Safe `u64` decimal parser returning `Option`.
+pub fn parse_u64_safe(s: str) -> Option<u64> {
+    let opt: Option<u64> = try {
+        .Some(std.num.parse_u64(s.trim())?)
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => .None,
+    }
+    opt
+}
+
+/// Safe `i64` decimal parser returning `Option`.
+pub fn parse_i64_safe(s: str) -> Option<i64> {
+    let opt: Option<i64> = try {
+        .Some(std.num.parse_i64(s.trim())?)
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => .None,
+    }
+    opt
+}
+
+/// Safe `i32` decimal parser returning `Option`.
+pub fn parse_i32_safe(s: str) -> Option<i32> {
+    let .Some(v) = parse_i64_safe(s) else { return .None }
+    if v < -2147483648i64 || v > 2147483647i64 {
+        return .None
+    }
+    .Some(v.to_i32())
+}
+
+/// Safe `u32` decimal parser returning `Option`.
+pub fn parse_u32_safe(s: str) -> Option<u32> {
+    let .Some(v) = parse_u64_safe(s) else { return .None }
+    if v > 4294967295u64 {
+        return .None
+    }
+    .Some(v.to_u32())
+}
+
+/// Builds an inclusive rectangle from two corner coordinates in any order.
+pub fn rect_from_corners(x1: i32, z1: i32, x2: i32, z2: i32) -> ClaimRect {
+    let min_x = if x1 <= x2 { x1 } else { x2 }
+    let max_x = if x1 <= x2 { x2 } else { x1 }
+    let min_z = if z1 <= z2 { z1 } else { z2 }
+    let max_z = if z1 <= z2 { z2 } else { z1 }
+    ClaimRect { min_x, max_x, min_z, max_z }
+}
+
+/// Builds an inclusive 16x16 rectangle covering chunk `(cx, cz)`.
+pub fn rect_from_chunk(cx: i32, cz: i32) -> ClaimRect {
+    let min_x = cx * 16
+    let min_z = cz * 16
+    ClaimRect {
+        min_x,
+        max_x: min_x + 15,
+        min_z,
+        max_z: min_z + 15,
+    }
+}
+
+/// Width of `rect` along X in blocks (inclusive).
+pub fn rect_width(rect: ClaimRect) -> i64 {
+    rect.max_x.to_i64() - rect.min_x.to_i64() + 1i64
+}
+
+/// Length of `rect` along Z in blocks (inclusive).
+pub fn rect_length(rect: ClaimRect) -> i64 {
+    rect.max_z.to_i64() - rect.min_z.to_i64() + 1i64
+}
+
+/// Area of `rect` in 2D blocks (clamped on extreme coordinates).
+pub fn rect_area(rect: ClaimRect) -> i64 {
+    let w = rect_width(rect)
+    let l = rect_length(rect)
+    if w <= 0i64 || l <= 0i64 {
+        return 0i64
+    }
+    w * l
+}
+
+/// Returns `true` when `(x, z)` lies inside `rect` (inclusive bounds).
+pub fn rect_contains(rect: ClaimRect, x: i32, z: i32) -> bool {
+    x >= rect.min_x && x <= rect.max_x && z >= rect.min_z && z <= rect.max_z
+}
+
+/// Returns `true` when `a` and `b` share at least one column.
+pub fn rect_overlaps(a: ClaimRect, b: ClaimRect) -> bool {
+    a.min_x <= b.max_x && a.max_x >= b.min_x && a.min_z <= b.max_z && a.max_z >= b.min_z
+}
+
+/// Returns `true` when `inner` lies completely within `outer`.
+pub fn rect_contains_rect(outer: ClaimRect, inner: ClaimRect) -> bool {
+    inner.min_x >= outer.min_x
+        && inner.max_x <= outer.max_x
+        && inner.min_z >= outer.min_z
+        && inner.max_z <= outer.max_z
+}
+
+/// Returns the human-readable name for a trust level.
+pub fn trust_label(level: u8) -> str {
+    if level == TRUST_ACCESS { "Access" }
+    else if level == TRUST_CONTAINER { "Container" }
+    else if level == TRUST_BUILD { "Build" }
+    else if level == TRUST_PERMISSION { "Permission" }
+    else { "None" }
+}
+
+/// Checks whether `bit` is set in `flags_bits`.
+pub fn has_flag(flags_bits: u32, bit: u32) -> bool {
+    (flags_bits & bit) != 0u32
+}
+
+/// Sets or clears `bit` inside `flags_bits`.
+pub fn with_flag(flags_bits: u32, bit: u32, enabled: bool) -> u32 {
+    if enabled {
+        flags_bits | bit
+    } else {
+        flags_bits & (0xFFFF_FFFFu32 ^ bit)
+    }
+}
+
+/// Resolves a claim flag name (or short alias) to its bitmask constant.
+pub fn flag_bit_from_name(raw: str) -> Option<u32> {
+    let name = to_ascii_lower(raw.trim())
+    if name == "pvp" {
+        return .Some(FLAG_PVP)
+    }
+    if name == "explosions" || name == "explosion" || name == "tnt" {
+        return .Some(FLAG_EXPLOSIONS)
+    }
+    if name == "fire-spread" || name == "fire" {
+        return .Some(FLAG_FIRE_SPREAD)
+    }
+    if name == "mob-griefing" || name == "mobs" {
+        return .Some(FLAG_MOB_GRIEFING)
+    }
+    if name == "public-containers" || name == "containers" {
+        return .Some(FLAG_PUBLIC_CONTAINERS)
+    }
+    .None
+}
+
+/// Canonical display name for a claim flag bitmask constant.
+pub fn flag_name_from_bit(bit: u32) -> str {
+    if bit == FLAG_PVP { "pvp" }
+    else if bit == FLAG_EXPLOSIONS { "explosions" }
+    else if bit == FLAG_FIRE_SPREAD { "fire-spread" }
+    else if bit == FLAG_MOB_GRIEFING { "mob-griefing" }
+    else if bit == FLAG_PUBLIC_CONTAINERS { "public-containers" }
+    else { "unknown" }
+}
+
+/// Formats active/inactive state of all claim flags concisely.
+pub fn format_flags(flags_bits: u32) -> str {
+    let pvp = has_flag(flags_bits, FLAG_PVP)
+    let exp = has_flag(flags_bits, FLAG_EXPLOSIONS)
+    let fire = has_flag(flags_bits, FLAG_FIRE_SPREAD)
+    let mob = has_flag(flags_bits, FLAG_MOB_GRIEFING)
+    let pc = has_flag(flags_bits, FLAG_PUBLIC_CONTAINERS)
+    "pvp=$pvp, explosions=$exp, fire-spread=$fire, mob-griefing=$mob, public-containers=$pc"
+}
+
+/// Strips optional whitespace, `"minecraft:"` prefix, and `[...]` blockstate properties.
+pub fn normalize_id(raw: str) -> str {
+    let lowered = to_ascii_lower(raw.trim())
+    let no_ns = if lowered.starts_with("minecraft:") {
+        xb_api.own_str(lowered[10..lowered.len()])
+    } else {
+        lowered
+    }
+    try {
+        let idx = no_ns.find("[")?
+        xb_api.own_str(no_ns[0..idx])
+    } catch {
+        NotFound { .. } => no_ns,
+    }
+}
+
+/// Extracts the held item name from `text_arg` (if tool ID) or `actor_inventory_snap`.
+/// Snapshot format: `"sel=<idx>;slot:item:count:dmg:max_dmg;..."`.
+pub fn resolve_held_item(text_arg: str, actor_inventory_snap: str) -> str {
+    let direct = normalize_id(text_arg)
+    if direct == "golden_shovel" || direct == "stick" {
+        return direct
+    }
+    let snap = actor_inventory_snap.trim()
+    if snap.is_empty() {
+        return ""
+    }
+    let parts = snap.split(";")
+    let selected: u64 = 0u64
+    for i in 0..parts.len() {
+        let part = parts[i].trim()
+        if part.starts_with("sel=") {
+            let sub = xb_api.own_str(part[4..part.len()])
+            if parse_u64_safe(sub) is .Some(s) {
+                selected = s
+            }
+        }
+    }
+    for i in 0..parts.len() {
+        let part = parts[i].trim()
+        if part.is_empty() || part.starts_with("sel=") {
+            continue
+        }
+        let fields = part.split(":")
+        if fields.len() < 5u64 {
+            continue
+        }
+        if parse_u64_safe(fields[0]) is .Some(slot) {
+            if slot == selected {
+                let count_idx = fields.len() - 3u64
+                if parse_u64_safe(fields[count_idx]) is .Some(cnt) {
+                    if cnt > 0u64 {
+                        let item_idx = fields.len() - 4u64
+                        return normalize_id(fields[item_idx])
+                    }
+                }
+            }
+        }
+    }
+    ""
+}
+
+/// Returns `true` if `block_name` is a protected container block (Container trust = 2).
+pub fn is_container_block(block_name: str) -> bool {
+    let n = normalize_id(block_name)
+    if n.is_empty() {
+        return false
+    }
+    n == "chest"
+        || n == "trapped_chest"
+        || n == "barrel"
+        || n == "furnace"
+        || n == "blast_furnace"
+        || n == "smoker"
+        || n == "hopper"
+        || n == "dispenser"
+        || n == "dropper"
+        || n == "brewing_stand"
+        || n == "crafter"
+        || n == "chiseled_bookshelf"
+        || n == "decorated_pot"
+        || n == "lectern"
+        || n.ends_with("shulker_box")
+}
+
+/// Returns `true` if `block_name` is a protected interactable block (Access trust = 1).
+pub fn is_interactable_block(block_name: str) -> bool {
+    let n = normalize_id(block_name)
+    if n.is_empty() {
+        return false
+    }
+    n == "lever"
+        || n == "repeater"
+        || n == "comparator"
+        || n == "note_block"
+        || n == "anvil"
+        || n == "chipped_anvil"
+        || n == "damaged_anvil"
+        || n == "bell"
+        || n == "beacon"
+        || n == "jukebox"
+        || n == "daylight_detector"
+        || n == "respawn_anchor"
+        || n.ends_with("_door")
+        || n.ends_with("_trapdoor")
+        || n.ends_with("_fence_gate")
+        || n.ends_with("_button")
+        || n.ends_with("_bed")
+}
+
+// ---------------------------------------------------------------------------
+// State key helpers
+// ---------------------------------------------------------------------------
+
+priv fn key_claim(id: u64) -> str {
+    "clm:claim:$id"
+}
+
+priv fn key_chunk(world: str, cx: i32, cz: i32) -> str {
+    "clm:c:$cx,$cz|$world"
+}
+
+priv fn key_owner_list(owner_lower: str) -> str {
+    "clm:o:$owner_lower"
+}
+
+priv fn key_bonus(player_lower: str) -> str {
+    "clm:bonus:$player_lower"
+}
+
+priv fn key_ignore(player_lower: str) -> str {
+    "clm:ignore:$player_lower"
+}
+
+priv fn key_admin_mode(player_lower: str) -> str {
+    "clm:admin:$player_lower"
+}
+
+priv fn key_subdivide_mode(player_lower: str) -> str {
+    "clm:subdiv:$player_lower"
+}
+
+priv fn key_corner1(player_lower: str) -> str {
+    "clm:sel:$player_lower"
+}
+
+// ---------------------------------------------------------------------------
+// Serialization helpers
+// ---------------------------------------------------------------------------
+
+priv fn encode_trusts(trusts: [TrustEntry]) -> str {
+    let b = std.bytes.Bytes.new()
+    for i in 0..trusts.len() {
+        if i > 0u64 {
+            b.push_str(",")
+        }
+        b.push_str(trusts[i].lower_name)
+        b.push_str(":")
+        b.push_str(trusts[i].display_name)
+        b.push_str(":")
+        b.push_u64(trusts[i].level.to_u64())
+    }
+    b.into_str_lossy()
+}
+
+priv fn decode_trusts(encoded: str) -> Vec<TrustEntry> {
+    let out: Vec<TrustEntry> = []
+    if encoded.trim().is_empty() {
+        return out
+    }
+    let owned = xb_api.own_str(encoded)
+    let items = owned.split(",")
+    for i in 0..items.len() {
+        let entry_raw = xb_api.own_str(items[i].trim())
+        if entry_raw.is_empty() {
+            continue
+        }
+        let parts = entry_raw.split(":")
+        if parts.len() != 3u64 {
+            continue
+        }
+        let .Some(lvl_u64) = parse_u64_safe(parts[2]) else { continue }
+        if lvl_u64 < 1u64 || lvl_u64 > 4u64 {
+            continue
+        }
+        out.push(TrustEntry {
+            lower_name: xb_api.own_str(parts[0]),
+            display_name: xb_api.own_str(parts[1]),
+            level: lvl_u64.to_u8(),
+        })
+    }
+    out
+}
+
+priv fn encode_subdivisions(subs: [ClaimRect]) -> str {
+    let b = std.bytes.Bytes.new()
+    for i in 0..subs.len() {
+        if i > 0u64 {
+            b.push_str(",")
+        }
+        b.push_i64(subs[i].min_x.to_i64())
+        b.push_str(":")
+        b.push_i64(subs[i].max_x.to_i64())
+        b.push_str(":")
+        b.push_i64(subs[i].min_z.to_i64())
+        b.push_str(":")
+        b.push_i64(subs[i].max_z.to_i64())
+    }
+    b.into_str_lossy()
+}
+
+priv fn decode_subdivisions(encoded: str) -> Vec<ClaimRect> {
+    let out: Vec<ClaimRect> = []
+    if encoded.trim().is_empty() {
+        return out
+    }
+    let owned = xb_api.own_str(encoded)
+    let items = owned.split(",")
+    for i in 0..items.len() {
+        let entry_raw = xb_api.own_str(items[i].trim())
+        if entry_raw.is_empty() {
+            continue
+        }
+        let parts = entry_raw.split(":")
+        if parts.len() != 4u64 {
+            continue
+        }
+        let .Some(min_x) = parse_i32_safe(parts[0]) else { continue }
+        let .Some(max_x) = parse_i32_safe(parts[1]) else { continue }
+        let .Some(min_z) = parse_i32_safe(parts[2]) else { continue }
+        let .Some(max_z) = parse_i32_safe(parts[3]) else { continue }
+        out.push(ClaimRect { min_x, max_x, min_z, max_z })
+    }
+    out
+}
+
+/// Encodes a `ClaimRecord` into a single pipe-delimited persistent string.
+pub fn encode_claim(c: ClaimRecord) -> str {
+    let adm = if c.is_admin { "1" } else { "0" }
+    let t_str = encode_trusts(c.trusts.view_of())
+    let s_str = encode_subdivisions(c.subdivisions.view_of())
+    let b = std.bytes.Bytes.new()
+    b.push_u64(c.id)
+    b.push_str("|")
+    b.push_str(c.world)
+    b.push_str("|")
+    b.push_str(c.owner_lower)
+    b.push_str("|")
+    b.push_str(c.owner_name)
+    b.push_str("|")
+    b.push_str(adm)
+    b.push_str("|")
+    b.push_i64(c.rect.min_x.to_i64())
+    b.push_str("|")
+    b.push_i64(c.rect.max_x.to_i64())
+    b.push_str("|")
+    b.push_i64(c.rect.min_z.to_i64())
+    b.push_str("|")
+    b.push_i64(c.rect.max_z.to_i64())
+    b.push_str("|")
+    b.push_u64(c.flags_bits.to_u64())
+    b.push_str("|")
+    b.push_u64(c.public_trust.to_u64())
+    b.push_str("|")
+    b.push_str(t_str)
+    b.push_str("|")
+    b.push_str(s_str)
+    b.into_str_lossy()
+}
+
+/// Decodes a pipe-delimited persistent string back into a `ClaimRecord`.
+pub fn decode_claim(encoded: str) -> Option<ClaimRecord> {
+    if encoded.trim().is_empty() {
+        return .None
+    }
+    let owned = xb_api.own_str(encoded)
+    let parts = owned.split("|")
+    if parts.len() != 13u64 {
+        return .None
+    }
+    let .Some(id) = parse_u64_safe(parts[0]) else { return .None }
+    let .Some(min_x) = parse_i32_safe(parts[5]) else { return .None }
+    let .Some(max_x) = parse_i32_safe(parts[6]) else { return .None }
+    let .Some(min_z) = parse_i32_safe(parts[7]) else { return .None }
+    let .Some(max_z) = parse_i32_safe(parts[8]) else { return .None }
+    let .Some(flags_bits) = parse_u32_safe(parts[9]) else { return .None }
+    let .Some(pub_u64) = parse_u64_safe(parts[10]) else { return .None }
+    let pub_trust = if pub_u64 <= 4u64 { pub_u64.to_u8() } else { TRUST_NONE }
+    let trusts = decode_trusts(parts[11])
+    let subs = decode_subdivisions(parts[12])
+    .Some(ClaimRecord {
+        id,
+        world: xb_api.own_str(parts[1]),
+        owner_lower: xb_api.own_str(parts[2]),
+        owner_name: xb_api.own_str(parts[3]),
+        is_admin: parts[4] == "1",
+        rect: ClaimRect { min_x, max_x, min_z, max_z },
+        flags_bits,
+        public_trust: pub_trust,
+        trusts,
+        subdivisions: subs,
+    })
+}
+
+priv fn join_comma(items: [str]) -> str {
+    let b = std.bytes.Bytes.new()
+    for i in 0..items.len() {
+        if i > 0u64 {
+            b.push_str(",")
+        }
+        b.push_str(items[i])
+    }
+    b.into_str_lossy()
+}
+
+priv fn split_comma(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if raw.trim().is_empty() {
+        return out
+    }
+    let owned = xb_api.own_str(raw)
+    let parts = owned.split(",")
+    for i in 0..parts.len() {
+        let p = parts[i].trim()
+        if !p.is_empty() {
+            out.push(xb_api.own_str(p))
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// List index helpers
+// ---------------------------------------------------------------------------
+
+priv fn list_read_owned(ctx: xb_api.HotPluginContext, key: str) -> Vec<str> {
+    match ctx.lists.get_view(key) {
+        .Some(items) => xb_api.own_str_vec(items.view_of()),
+        .None => [],
+    }
+}
+
+priv fn list_add_unique(mut ctx: xb_api.HotPluginContext, key: str, value: str) {
+    let list: Vec<str> = match ctx.lists.remove(key) {
+        .Some(existing) => existing,
+        .None => Vec.with_capacity(4),
+    }
+    if !list.contains(value) {
+        list.push(xb_api.own_str(value))
+    }
+    ctx.lists.insert(xb_api.own_str(key), move list)
+}
+
+priv fn list_remove_value(mut ctx: xb_api.HotPluginContext, key: str, value: str) {
+    let .Some(list) = ctx.lists.remove(key) else { return }
+    let kept: Vec<str> = Vec.with_capacity(list.len())
+    for i in 0..list.len() {
+        if list[i] != value {
+            kept.push(xb_api.own_str(list[i]))
+        }
+    }
+    if !kept.is_empty() {
+        ctx.lists.insert(xb_api.own_str(key), move kept)
+    }
+}
+
+priv fn index_claim_chunks(mut ctx: xb_api.HotPluginContext, id: u64, world: str, rect: ClaimRect) {
+    let min_cx = floor_div_16(rect.min_x)
+    let max_cx = floor_div_16(rect.max_x)
+    let min_cz = floor_div_16(rect.min_z)
+    let max_cz = floor_div_16(rect.max_z)
+    let id_str = "$id"
+    let cx = min_cx
+    while cx <= max_cx {
+        let cz = min_cz
+        while cz <= max_cz {
+            list_add_unique(mut ctx, key_chunk(world, cx, cz), id_str)
+            cz += 1
+        }
+        cx += 1
+    }
+}
+
+priv fn unindex_claim_chunks(mut ctx: xb_api.HotPluginContext, id: u64, world: str, rect: ClaimRect) {
+    let min_cx = floor_div_16(rect.min_x)
+    let max_cx = floor_div_16(rect.max_x)
+    let min_cz = floor_div_16(rect.min_z)
+    let max_cz = floor_div_16(rect.max_z)
+    let id_str = "$id"
+    let cx = min_cx
+    while cx <= max_cx {
+        let cz = min_cz
+        while cz <= max_cz {
+            list_remove_value(mut ctx, key_chunk(world, cx, cz), id_str)
+            cz += 1
+        }
+        cx += 1
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Counters, modes, selections, and accounts
+// ---------------------------------------------------------------------------
+
+/// Current number of active claims.
+pub fn claim_count(ctx: xb_api.HotPluginContext) -> i64 {
+    ctx.counters.lookup(KEY_CLAIM_COUNT) ?? 0i64
+}
+
+/// Number of players with `/ignoreclaims` currently active.
+pub fn ignore_count(ctx: xb_api.HotPluginContext) -> i64 {
+    ctx.counters.lookup(KEY_IGNORE_COUNT) ?? 0i64
+}
+
+/// Returns the next claim ID to allocate (defaults to 1).
+pub fn peek_next_id(ctx: xb_api.HotPluginContext) -> u64 {
+    let raw = ctx.counters.lookup(KEY_NEXT_ID) ?? 1i64
+    if raw < 1i64 { 1u64 } else { raw.to_u64() }
+}
+
+priv fn set_next_id(mut ctx: xb_api.HotPluginContext, next_id: u64) {
+    ctx.counters.insert(xb_api.own_str(KEY_NEXT_ID), next_id.to_i64())
+    ctx.emit_save_plugin_data(KEY_META_NEXT, "$next_id")
+}
+
+/// Returns bonus claim blocks for `player_name` (case-insensitive lookup).
+pub fn get_bonus_blocks(ctx: xb_api.HotPluginContext, player_name: str) -> i64 {
+    let lower = to_ascii_lower(sanitize_token(player_name))
+    ctx.counters.lookup(key_bonus(lower)) ?? 0i64
+}
+
+/// Adjusts persisted bonus claim blocks for `player_name` and returns the new bonus value.
+pub fn adjust_bonus_blocks(mut ctx: xb_api.HotPluginContext, player_name: str, delta: i64) -> i64 {
+    let lower = to_ascii_lower(sanitize_token(player_name))
+    let cur = ctx.counters.lookup(key_bonus(lower)) ?? 0i64
+    let next = cur + delta
+    let bk = key_bonus(lower)
+    ctx.counters.insert(xb_api.own_str(bk), next)
+    ctx.emit_save_plugin_data(bk, "$next")
+    // Track player key in persisted manifest so fresh loads restore bonus blocks.
+    let existing = ctx.get_persisted_data(KEY_META_PLAYERS) ?? ""
+    let players = split_comma(existing)
+    if !players.contains(lower) {
+        players.push(xb_api.own_str(lower))
+        ctx.emit_save_plugin_data(KEY_META_PLAYERS, join_comma(players.view_of()))
+    }
+    next
+}
+
+/// Total claim block allowance (initial + bonus).
+pub fn total_blocks(ctx: xb_api.HotPluginContext, player_name: str) -> i64 {
+    DEFAULT_INITIAL_BLOCKS + get_bonus_blocks(ctx, player_name)
+}
+
+/// Total claim blocks currently used by non-admin claims owned by `player_name`.
+pub fn used_blocks(ctx: xb_api.HotPluginContext, player_name: str) -> i64 {
+    let lower = to_ascii_lower(sanitize_token(player_name))
+    let ids = list_read_owned(ctx, key_owner_list(lower))
+    let total: i64 = 0i64
+    for i in 0..ids.len() {
+        if parse_u64_safe(ids[i]) is .Some(cid) {
+            if get_claim(ctx, cid) is .Some(c) {
+                if !c.is_admin {
+                    total += rect_area(c.rect)
+                }
+            }
+        }
+    }
+    total
+}
+
+/// Remaining claim blocks available to `player_name`.
+pub fn remaining_blocks(ctx: xb_api.HotPluginContext, player_name: str) -> i64 {
+    total_blocks(ctx, player_name) - used_blocks(ctx, player_name)
+}
+
+/// Returns `true` when `player_name` has `/ignoreclaims` enabled.
+pub fn is_ignoring_claims(ctx: xb_api.HotPluginContext, player_name: str) -> bool {
+    if ignore_count(ctx) == 0i64 {
+        return false
+    }
+    let lower = to_ascii_lower(sanitize_token(player_name))
+    if lower.is_empty() {
+        return false
+    }
+    ctx.flags.lookup(key_ignore(lower)) ?? false
+}
+
+/// Toggles `/ignoreclaims` for `player_name` and returns the new state.
+pub fn toggle_ignore_claims(mut ctx: xb_api.HotPluginContext, player_name: str) -> bool {
+    let lower = to_ascii_lower(sanitize_token(player_name))
+    let cur = ctx.flags.lookup(key_ignore(lower)) ?? false
+    let next = !cur
+    ctx.flags.insert(xb_api.own_str(key_ignore(lower)), next)
+    let cnt = ignore_count(ctx)
+    let next_cnt = if next { cnt + 1i64 } else if cnt > 0i64 { cnt - 1i64 } else { 0i64 }
+    ctx.counters.insert(xb_api.own_str(KEY_IGNORE_COUNT), next_cnt)
+    next
+}
+
+/// Returns `true` when `player_name` is in `/adminclaims` creation mode.
+pub fn is_admin_claims_mode(ctx: xb_api.HotPluginContext, player_name: str) -> bool {
+    let lower = to_ascii_lower(sanitize_token(player_name))
+    ctx.flags.lookup(key_admin_mode(lower)) ?? false
+}
+
+/// Toggles `/adminclaims` mode for `player_name` and returns the new state.
+pub fn toggle_admin_claims_mode(mut ctx: xb_api.HotPluginContext, player_name: str) -> bool {
+    let lower = to_ascii_lower(sanitize_token(player_name))
+    let next = !(ctx.flags.lookup(key_admin_mode(lower)) ?? false)
+    ctx.flags.insert(xb_api.own_str(key_admin_mode(lower)), next)
+    next
+}
+
+/// Returns `true` when `player_name` is in `/subdivideclaims` mode.
+pub fn is_subdivide_mode(ctx: xb_api.HotPluginContext, player_name: str) -> bool {
+    let lower = to_ascii_lower(sanitize_token(player_name))
+    ctx.flags.lookup(key_subdivide_mode(lower)) ?? false
+}
+
+/// Toggles `/subdivideclaims` mode for `player_name` and returns the new state.
+pub fn toggle_subdivide_mode(mut ctx: xb_api.HotPluginContext, player_name: str) -> bool {
+    let lower = to_ascii_lower(sanitize_token(player_name))
+    let next = !(ctx.flags.lookup(key_subdivide_mode(lower)) ?? false)
+    ctx.flags.insert(xb_api.own_str(key_subdivide_mode(lower)), next)
+    next
+}
+
+/// Reads pending corner 1 selection for the two-corner claim tool.
+pub fn get_corner1(ctx: xb_api.HotPluginContext, player_name: str) -> Option<CornerSelection> {
+    let lower = to_ascii_lower(sanitize_token(player_name))
+    let raw = ctx.kv.lookup(key_corner1(lower)) ?? ""
+    if raw.is_empty() {
+        return .None
+    }
+    let owned = xb_api.own_str(raw)
+    let parts = owned.split("|")
+    if parts.len() != 3u64 {
+        return .None
+    }
+    let .Some(x) = parse_i32_safe(parts[1]) else { return .None }
+    let .Some(z) = parse_i32_safe(parts[2]) else { return .None }
+    .Some(CornerSelection {
+        world: xb_api.own_str(parts[0]),
+        x,
+        z,
+    })
+}
+
+/// Stores pending corner 1 selection for `player_name`.
+pub fn set_corner1(mut ctx: xb_api.HotPluginContext, player_name: str, world: str, x: i32, z: i32) {
+    let lower = to_ascii_lower(sanitize_token(player_name))
+    let w = sanitize_world(world)
+    let val = "$w|$x|$z"
+    ctx.kv.insert(xb_api.own_str(key_corner1(lower)), xb_api.own_str(val))
+}
+
+/// Clears pending corner 1 selection for `player_name`.
+pub fn clear_corner1(mut ctx: xb_api.HotPluginContext, player_name: str) {
+    let lower = to_ascii_lower(sanitize_token(player_name))
+    let _ = ctx.kv.remove(key_corner1(lower))
+}
+
+// ---------------------------------------------------------------------------
+// Claim lookup, storage, and persistence
+// ---------------------------------------------------------------------------
+
+/// Fetches a decoded claim record by ID from `ctx.kv`.
+pub fn get_claim(ctx: xb_api.HotPluginContext, id: u64) -> Option<ClaimRecord> {
+    let raw = ctx.kv.lookup(key_claim(id)) ?? ""
+    if raw.is_empty() {
+        return .None
+    }
+    decode_claim(raw)
+}
+
+/// O(1) spatial chunk-indexed lookup for the claim containing `(world, x, z)`.
+pub fn claim_at(ctx: xb_api.HotPluginContext, world: str, x: i32, z: i32) -> Option<ClaimRecord> {
+    if claim_count(ctx) == 0i64 {
+        return .None
+    }
+    let w = sanitize_world(world)
+    let cx = floor_div_16(x)
+    let cz = floor_div_16(z)
+    let .Some(bucket) = ctx.lists.get_view(key_chunk(w, cx, cz)) else { return .None }
+    let ids = xb_api.own_str_vec(bucket.view_of())
+    for i in 0..ids.len() {
+        if parse_u64_safe(ids[i]) is .Some(cid) {
+            if get_claim(ctx, cid) is .Some(c) {
+                if c.world == w && rect_contains(c.rect, x, z) {
+                    return .Some(c)
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Returns the ID of any claim in `world` overlapping `rect` (optionally ignoring `ignore_id`).
+pub fn find_overlap(ctx: xb_api.HotPluginContext, world: str, rect: ClaimRect, ignore_id: u64) -> Option<u64> {
+    if claim_count(ctx) == 0i64 {
+        return .None
+    }
+    let w = sanitize_world(world)
+    let min_cx = floor_div_16(rect.min_x)
+    let max_cx = floor_div_16(rect.max_x)
+    let min_cz = floor_div_16(rect.min_z)
+    let max_cz = floor_div_16(rect.max_z)
+    let cx = min_cx
+    while cx <= max_cx {
+        let cz = min_cz
+        while cz <= max_cz {
+            if ctx.lists.get_view(key_chunk(w, cx, cz)) is .Some(bucket) {
+                let ids = xb_api.own_str_vec(bucket.view_of())
+                for i in 0..ids.len() {
+                    if parse_u64_safe(ids[i]) is .Some(cid) {
+                        if cid == ignore_id {
+                            continue
+                        }
+                        if get_claim(ctx, cid) is .Some(existing) {
+                            if existing.world == w && rect_overlaps(existing.rect, rect) {
+                                return .Some(cid)
+                            }
+                        }
+                    }
+                }
+            }
+            cz += 1
+        }
+        cx += 1
+    }
+    .None
+}
+
+/// Persists the claim ID list manifest to `persisted_data`.
+priv fn persist_all_ids(mut ctx: xb_api.HotPluginContext) {
+    let ids = list_read_owned(ctx, KEY_ALL_IDS)
+    ctx.emit_save_plugin_data(KEY_META_IDS, join_comma(ids.view_of()))
+}
+
+/// Writes an updated claim record into `ctx.kv` and `persisted_data`.
+pub fn save_claim(mut ctx: xb_api.HotPluginContext, claim: ClaimRecord) {
+    let ck = key_claim(claim.id)
+    let encoded = encode_claim(claim)
+    ctx.kv.insert(xb_api.own_str(ck), xb_api.own_str(encoded))
+    ctx.emit_save_plugin_data(ck, encoded)
+}
+
+/// Returns all claim IDs owned by `player_name` (non-admin claims).
+pub fn player_claim_ids(ctx: xb_api.HotPluginContext, player_name: str) -> Vec<u64> {
+    let lower = to_ascii_lower(sanitize_token(player_name))
+    let raw_ids = list_read_owned(ctx, key_owner_list(lower))
+    let out: Vec<u64> = []
+    for i in 0..raw_ids.len() {
+        if parse_u64_safe(raw_ids[i]) is .Some(cid) {
+            out.push(cid)
+        }
+    }
+    out
+}
+
+/// Validates and creates a new claim (or admin claim), updating all indexes and persistence.
+pub fn create_claim(
+    mut ctx: xb_api.HotPluginContext,
+    world: str,
+    owner_name: str,
+    rect: ClaimRect,
+    is_admin: bool,
+) -> Result<ClaimRecord, str> {
+    let w = sanitize_world(world)
+    let width = rect_width(rect)
+    let length = rect_length(rect)
+    if width < MIN_CLAIM_WIDTH || length < MIN_CLAIM_WIDTH {
+        return .Err("Claim must be at least ${MIN_CLAIM_WIDTH}x${MIN_CLAIM_WIDTH} blocks.")
+    }
+    let area = rect_area(rect)
+    if area < MIN_CLAIM_AREA {
+        return .Err("Claim area ($area) is below minimum ($MIN_CLAIM_AREA).")
+    }
+    if find_overlap(ctx, w, rect, 0u64) is .Some(conflict_id) {
+        return .Err("This area overlaps existing claim #$conflict_id.")
+    }
+    let clean_owner = if is_admin { "Admin" } else { sanitize_token(owner_name) }
+    let owner_lower = if is_admin { "" } else { to_ascii_lower(clean_owner) }
+    if !is_admin {
+        let owned = player_claim_ids(ctx, owner_lower)
+        if owned.len() >= MAX_CLAIMS_PER_PLAYER {
+            return .Err("You have reached the maximum number of claims ($MAX_CLAIMS_PER_PLAYER).")
+        }
+        let avail = remaining_blocks(ctx, owner_lower)
+        if area > avail {
+            return .Err("Not enough claim blocks (need $area, have $avail remaining).")
+        }
+    }
+    let id = peek_next_id(ctx)
+    set_next_id(mut ctx, id + 1u64)
+    let rec = ClaimRecord {
+        id,
+        world: xb_api.own_str(w),
+        owner_lower: xb_api.own_str(owner_lower),
+        owner_name: xb_api.own_str(clean_owner),
+        is_admin,
+        rect,
+        flags_bits: DEFAULT_FLAGS_BITS,
+        public_trust: TRUST_NONE,
+        trusts: [],
+        subdivisions: [],
+    }
+    let ck = key_claim(id)
+    let encoded = encode_claim(rec)
+    ctx.kv.insert(xb_api.own_str(ck), xb_api.own_str(encoded))
+    ctx.emit_save_plugin_data(ck, encoded)
+    index_claim_chunks(mut ctx, id, w, rect)
+    let id_str = "$id"
+    list_add_unique(mut ctx, KEY_ALL_IDS, id_str)
+    if !is_admin && !owner_lower.is_empty() {
+        list_add_unique(mut ctx, key_owner_list(owner_lower), id_str)
+    }
+    let next_cnt = claim_count(ctx) + 1i64
+    ctx.counters.insert(xb_api.own_str(KEY_CLAIM_COUNT), next_cnt)
+    persist_all_ids(mut ctx)
+    .Ok(rec)
+}
+
+/// Removes a claim by ID, updates spatial and owner indexes, and deletes persisted data.
+pub fn delete_claim(mut ctx: xb_api.HotPluginContext, id: u64) -> Option<ClaimRecord> {
+    let .Some(existing) = get_claim(ctx, id) else { return .None }
+    let ck = key_claim(id)
+    let _ = ctx.kv.remove(ck)
+    ctx.emit_delete_plugin_data(ck)
+    unindex_claim_chunks(mut ctx, id, existing.world, existing.rect)
+    let id_str = "$id"
+    list_remove_value(mut ctx, KEY_ALL_IDS, id_str)
+    if !existing.is_admin && !existing.owner_lower.is_empty() {
+        list_remove_value(mut ctx, key_owner_list(existing.owner_lower), id_str)
+    }
+    let cur_cnt = claim_count(ctx)
+    let next_cnt = if cur_cnt > 0i64 { cur_cnt - 1i64 } else { 0i64 }
+    ctx.counters.insert(xb_api.own_str(KEY_CLAIM_COUNT), next_cnt)
+    persist_all_ids(mut ctx)
+    .Some(existing)
+}
+
+/// Extends an existing claim either symmetrically or in a cardinal direction.
+pub fn extend_claim(
+    mut ctx: xb_api.HotPluginContext,
+    id: u64,
+    actor_name: str,
+    bypass: bool,
+    blocks: i64,
+    dir: str,
+) -> Result<ClaimRecord, str> {
+    if blocks <= 0i64 || blocks > MAX_EXTEND_BLOCKS {
+        return .Err("Extension blocks must be between 1 and $MAX_EXTEND_BLOCKS.")
+    }
+    let .Some(claim) = get_claim(ctx, id) else { return .Err("Claim #$id not found.") }
+    if !bypass && !is_owner(claim, actor_name) {
+        return .Err("You do not own claim #$id.")
+    }
+    let d = blocks.to_i32()
+    let dir_l = to_ascii_lower(dir.trim())
+    let new_rect = if dir_l == "north" {
+        ClaimRect {
+            min_x: claim.rect.min_x,
+            max_x: claim.rect.max_x,
+            min_z: claim.rect.min_z - d,
+            max_z: claim.rect.max_z,
+        }
+    } else if dir_l == "south" {
+        ClaimRect {
+            min_x: claim.rect.min_x,
+            max_x: claim.rect.max_x,
+            min_z: claim.rect.min_z,
+            max_z: claim.rect.max_z + d,
+        }
+    } else if dir_l == "west" {
+        ClaimRect {
+            min_x: claim.rect.min_x - d,
+            max_x: claim.rect.max_x,
+            min_z: claim.rect.min_z,
+            max_z: claim.rect.max_z,
+        }
+    } else if dir_l == "east" {
+        ClaimRect {
+            min_x: claim.rect.min_x,
+            max_x: claim.rect.max_x + d,
+            min_z: claim.rect.min_z,
+            max_z: claim.rect.max_z,
+        }
+    } else {
+        ClaimRect {
+            min_x: claim.rect.min_x - d,
+            max_x: claim.rect.max_x + d,
+            min_z: claim.rect.min_z - d,
+            max_z: claim.rect.max_z + d,
+        }
+    }
+    if find_overlap(ctx, claim.world, new_rect, id) is .Some(conflict_id) {
+        return .Err("Extending overlaps existing claim #$conflict_id.")
+    }
+    let extra = rect_area(new_rect) - rect_area(claim.rect)
+    if !claim.is_admin && !bypass {
+        let avail = remaining_blocks(ctx, actor_name)
+        if extra > avail {
+            return .Err("Not enough claim blocks (need $extra more, have $avail remaining).")
+        }
+    }
+    unindex_claim_chunks(mut ctx, id, claim.world, claim.rect)
+    index_claim_chunks(mut ctx, id, claim.world, new_rect)
+    let updated = ClaimRecord {
+        id: claim.id,
+        world: xb_api.own_str(claim.world),
+        owner_lower: xb_api.own_str(claim.owner_lower),
+        owner_name: xb_api.own_str(claim.owner_name),
+        is_admin: claim.is_admin,
+        rect: new_rect,
+        flags_bits: claim.flags_bits,
+        public_trust: claim.public_trust,
+        trusts: claim.trusts,
+        subdivisions: claim.subdivisions,
+    }
+    save_claim(mut ctx, updated)
+    .Ok(updated)
+}
+
+/// Adds a non-overlapping subdivision completely inside `claim_id`.
+pub fn add_subdivision(
+    mut ctx: xb_api.HotPluginContext,
+    claim_id: u64,
+    actor_name: str,
+    bypass: bool,
+    rect: ClaimRect,
+) -> Result<ClaimRecord, str> {
+    let .Some(claim) = get_claim(ctx, claim_id) else { return .Err("Parent claim not found.") }
+    if !bypass && !is_owner(claim, actor_name) {
+        return .Err("Only the owner can subdivide claim #$claim_id.")
+    }
+    if !rect_contains_rect(claim.rect, rect) {
+        return .Err("Subdivision must lie completely inside claim #$claim_id.")
+    }
+    for i in 0..claim.subdivisions.len() {
+        if rect_overlaps(claim.subdivisions[i], rect) {
+            return .Err("Subdivision overlaps an existing subdivision.")
+        }
+    }
+    let next_subs: Vec<ClaimRect> = []
+    for i in 0..claim.subdivisions.len() {
+        next_subs.push(claim.subdivisions[i])
+    }
+    next_subs.push(rect)
+    let updated = ClaimRecord {
+        id: claim.id,
+        world: xb_api.own_str(claim.world),
+        owner_lower: xb_api.own_str(claim.owner_lower),
+        owner_name: xb_api.own_str(claim.owner_name),
+        is_admin: claim.is_admin,
+        rect: claim.rect,
+        flags_bits: claim.flags_bits,
+        public_trust: claim.public_trust,
+        trusts: claim.trusts,
+        subdivisions: next_subs,
+    }
+    save_claim(mut ctx, updated)
+    .Ok(updated)
+}
+
+/// Deletes all non-admin claims owned by `player_name` and returns `(count, refunded_blocks)`.
+pub fn abandon_all_for_player(mut ctx: xb_api.HotPluginContext, player_name: str) -> (u64, i64) {
+    let ids = player_claim_ids(ctx, player_name)
+    let removed: u64 = 0u64
+    let refunded: i64 = 0i64
+    for i in 0..ids.len() {
+        if delete_claim(mut ctx, ids[i]) is .Some(rec) {
+            removed += 1u64
+            refunded += rect_area(rec.rect)
+        }
+    }
+    (removed, refunded)
+}
+
+// ---------------------------------------------------------------------------
+// Trust hierarchy & flag updates
+// ---------------------------------------------------------------------------
+
+/// Returns `true` if `player_name` is the non-admin owner of `claim`.
+pub fn is_owner(claim: ClaimRecord, player_name: str) -> bool {
+    if claim.is_admin {
+        return false
+    }
+    let lower = to_ascii_lower(sanitize_token(player_name))
+    !lower.is_empty() && claim.owner_lower == lower
+}
+
+/// Computes the effective trust level for `player_name` on `claim` (including `public`).
+pub fn effective_trust(claim: ClaimRecord, player_name: str) -> u8 {
+    if is_owner(claim, player_name) {
+        return TRUST_PERMISSION
+    }
+    let lower = to_ascii_lower(sanitize_token(player_name))
+    let best = claim.public_trust
+    for i in 0..claim.trusts.len() {
+        if claim.trusts[i].lower_name == lower {
+            if claim.trusts[i].level > best {
+                best = claim.trusts[i].level
+            }
+        }
+    }
+    best
+}
+
+/// Returns `true` if `player_name` satisfies at least `required` trust on `claim`.
+pub fn has_trust(claim: ClaimRecord, player_name: str, required: u8) -> bool {
+    effective_trust(claim, player_name) >= required
+}
+
+/// Returns `true` if `actor_name` may manage trust entries on `claim`.
+pub fn can_manage_trust(claim: ClaimRecord, actor_name: str, bypass: bool) -> bool {
+    bypass || is_owner(claim, actor_name) || effective_trust(claim, actor_name) >= TRUST_PERMISSION
+}
+
+/// Sets or updates trust for `target_name` (or `"public"`) on `claim_id`.
+pub fn set_claim_trust(
+    mut ctx: xb_api.HotPluginContext,
+    claim_id: u64,
+    actor_name: str,
+    bypass: bool,
+    target_name: str,
+    level: u8,
+) -> Result<ClaimRecord, str> {
+    let .Some(claim) = get_claim(ctx, claim_id) else { return .Err("Claim #$claim_id not found.") }
+    if !can_manage_trust(claim, actor_name, bypass) {
+        return .Err("You do not have permission to manage trust in claim #$claim_id.")
+    }
+    let clean_target = sanitize_token(target_name)
+    let lower_target = to_ascii_lower(clean_target)
+    if lower_target.is_empty() {
+        return .Err("Target player name cannot be empty.")
+    }
+    let next_public = claim.public_trust
+    let next_trusts: Vec<TrustEntry> = []
+    if lower_target == "public" {
+        next_public = level
+        for i in 0..claim.trusts.len() {
+            next_trusts.push(TrustEntry {
+                lower_name: xb_api.own_str(claim.trusts[i].lower_name),
+                display_name: xb_api.own_str(claim.trusts[i].display_name),
+                level: claim.trusts[i].level,
+            })
+        }
+    } else {
+        let found = false
+        for i in 0..claim.trusts.len() {
+            if claim.trusts[i].lower_name == lower_target {
+                found = true
+                next_trusts.push(TrustEntry {
+                    lower_name: xb_api.own_str(lower_target),
+                    display_name: xb_api.own_str(clean_target),
+                    level,
+                })
+            } else {
+                next_trusts.push(TrustEntry {
+                    lower_name: xb_api.own_str(claim.trusts[i].lower_name),
+                    display_name: xb_api.own_str(claim.trusts[i].display_name),
+                    level: claim.trusts[i].level,
+                })
+            }
+        }
+        if !found {
+            next_trusts.push(TrustEntry {
+                lower_name: xb_api.own_str(lower_target),
+                display_name: xb_api.own_str(clean_target),
+                level,
+            })
+        }
+    }
+    let updated = ClaimRecord {
+        id: claim.id,
+        world: xb_api.own_str(claim.world),
+        owner_lower: xb_api.own_str(claim.owner_lower),
+        owner_name: xb_api.own_str(claim.owner_name),
+        is_admin: claim.is_admin,
+        rect: claim.rect,
+        flags_bits: claim.flags_bits,
+        public_trust: next_public,
+        trusts: next_trusts,
+        subdivisions: claim.subdivisions,
+    }
+    save_claim(mut ctx, updated)
+    .Ok(updated)
+}
+
+/// Revokes trust for `target_name` (or `"public"`) on `claim_id`. Returns `(updated, changed)`.
+pub fn revoke_claim_trust(
+    mut ctx: xb_api.HotPluginContext,
+    claim_id: u64,
+    actor_name: str,
+    bypass: bool,
+    target_name: str,
+) -> Result<(ClaimRecord, bool), str> {
+    let .Some(claim) = get_claim(ctx, claim_id) else { return .Err("Claim #$claim_id not found.") }
+    if !can_manage_trust(claim, actor_name, bypass) {
+        return .Err("You do not have permission to manage trust in claim #$claim_id.")
+    }
+    let lower_target = to_ascii_lower(sanitize_token(target_name))
+    let changed = false
+    let next_public = claim.public_trust
+    let next_trusts: Vec<TrustEntry> = []
+    if lower_target == "public" {
+        if next_public != TRUST_NONE {
+            next_public = TRUST_NONE
+            changed = true
+        }
+        for i in 0..claim.trusts.len() {
+            next_trusts.push(TrustEntry {
+                lower_name: xb_api.own_str(claim.trusts[i].lower_name),
+                display_name: xb_api.own_str(claim.trusts[i].display_name),
+                level: claim.trusts[i].level,
+            })
+        }
+    } else {
+        for i in 0..claim.trusts.len() {
+            if claim.trusts[i].lower_name == lower_target {
+                changed = true
+            } else {
+                next_trusts.push(TrustEntry {
+                    lower_name: xb_api.own_str(claim.trusts[i].lower_name),
+                    display_name: xb_api.own_str(claim.trusts[i].display_name),
+                    level: claim.trusts[i].level,
+                })
+            }
+        }
+    }
+    let updated = ClaimRecord {
+        id: claim.id,
+        world: xb_api.own_str(claim.world),
+        owner_lower: xb_api.own_str(claim.owner_lower),
+        owner_name: xb_api.own_str(claim.owner_name),
+        is_admin: claim.is_admin,
+        rect: claim.rect,
+        flags_bits: claim.flags_bits,
+        public_trust: next_public,
+        trusts: next_trusts,
+        subdivisions: claim.subdivisions,
+    }
+    if changed {
+        save_claim(mut ctx, updated)
+    }
+    .Ok((updated, changed))
+}
+
+/// Updates a per-claim boolean flag on `claim_id`.
+pub fn set_claim_flag(
+    mut ctx: xb_api.HotPluginContext,
+    claim_id: u64,
+    actor_name: str,
+    bypass: bool,
+    flag_name: str,
+    enabled: bool,
+) -> Result<ClaimRecord, str> {
+    let .Some(claim) = get_claim(ctx, claim_id) else { return .Err("Claim #$claim_id not found.") }
+    if !bypass && !is_owner(claim, actor_name) {
+        return .Err("Only the claim owner (or op) can change flags on claim #$claim_id.")
+    }
+    let .Some(bit) = flag_bit_from_name(flag_name) else {
+        return .Err("Unknown flag. Valid: pvp, explosions, fire-spread, mob-griefing, public-containers.")
+    }
+    let next_bits = with_flag(claim.flags_bits, bit, enabled)
+    let updated = ClaimRecord {
+        id: claim.id,
+        world: xb_api.own_str(claim.world),
+        owner_lower: xb_api.own_str(claim.owner_lower),
+        owner_name: xb_api.own_str(claim.owner_name),
+        is_admin: claim.is_admin,
+        rect: claim.rect,
+        flags_bits: next_bits,
+        public_trust: claim.public_trust,
+        trusts: claim.trusts,
+        subdivisions: claim.subdivisions,
+    }
+    save_claim(mut ctx, updated)
+    .Ok(updated)
+}
+
+// ---------------------------------------------------------------------------
+// Load / restore from `ctx.persisted_data`
+// ---------------------------------------------------------------------------
+
+/// Restores all persisted claims, bonus blocks, and chunk/owner indexes on `HOT_EVENT_LOAD`.
+pub fn load_from_persisted(mut ctx: xb_api.HotPluginContext) {
+    ctx.kv.insert(xb_api.own_str(KEY_VERSION), xb_api.own_str(PLUGIN_VERSION))
+    // Restore next_id.
+    let next_id: u64 = 1u64
+    if ctx.get_persisted_data(KEY_META_NEXT) is .Some(raw_next) {
+        if parse_u64_safe(raw_next) is .Some(n) {
+            if n >= 1u64 {
+                next_id = n
+            }
+        }
+    }
+    // Restore bonus claim blocks manifest.
+    if ctx.get_persisted_data(KEY_META_PLAYERS) is .Some(raw_players) {
+        let players = split_comma(raw_players)
+        for i in 0..players.len() {
+            let p = players[i]
+            let bk = key_bonus(p)
+            if ctx.get_persisted_data(bk) is .Some(raw_val) {
+                if parse_i64_safe(raw_val) is .Some(val) {
+                    ctx.counters.insert(xb_api.own_str(bk), val)
+                }
+            }
+        }
+    }
+    // Restore claims and rebuild spatial chunk & owner indexes.
+    let restored_count: i64 = 0i64
+    let ids_raw = ctx.get_persisted_data(KEY_META_IDS) ?? ""
+    let ids = split_comma(ids_raw)
+    let kept_ids: Vec<str> = []
+    for i in 0..ids.len() {
+        if parse_u64_safe(ids[i]) is .Some(cid) {
+            let ck = key_claim(cid)
+            if ctx.get_persisted_data(ck) is .Some(encoded) {
+                if decode_claim(encoded) is .Some(rec) {
+                    ctx.kv.insert(xb_api.own_str(ck), xb_api.own_str(encoded))
+                    index_claim_chunks(mut ctx, rec.id, rec.world, rec.rect)
+                    let id_str = "$cid"
+                    kept_ids.push(xb_api.own_str(id_str))
+                    if !rec.is_admin && !rec.owner_lower.is_empty() {
+                        list_add_unique(mut ctx, key_owner_list(rec.owner_lower), id_str)
+                    }
+                    restored_count += 1i64
+                    if rec.id >= next_id {
+                        next_id = rec.id + 1u64
+                    }
+                }
+            }
+        }
+    }
+    if !kept_ids.is_empty() {
+        ctx.lists.insert(xb_api.own_str(KEY_ALL_IDS), move kept_ids)
+    }
+    ctx.counters.insert(xb_api.own_str(KEY_CLAIM_COUNT), restored_count)
+    ctx.counters.insert(xb_api.own_str(KEY_NEXT_ID), next_id.to_i64())
+    if !ctx.counters.contains(KEY_IGNORE_COUNT) {
+        ctx.counters.insert(xb_api.own_str(KEY_IGNORE_COUNT), 0i64)
+    }
+}
+
+/// Formats a concise one-line summary of a claim record.
+pub fn format_claim_summary(c: ClaimRecord) -> str {
+    let area = rect_area(c.rect)
+    let tag = if c.is_admin { " [Admin]" } else { "" }
+    "#${c.id}$tag owner=${c.owner_name} world=${c.world} (${c.rect.min_x},${c.rect.min_z})..(${c.rect.max_x},${c.rect.max_z}) area=$area"
+}
+
+/// Formats a full inspection report for a claim record.
+pub fn format_claim_inspect(c: ClaimRecord) -> str {
+    let area = rect_area(c.rect)
+    let tag = if c.is_admin { " [Admin]" } else { "" }
+    let flags = format_flags(c.flags_bits)
+    let subs = c.subdivisions.len()
+    "[claims] Claim #${c.id}$tag | Owner: ${c.owner_name} | World: ${c.world} | Bounds: (${c.rect.min_x},${c.rect.min_z})..(${c.rect.max_x},${c.rect.max_z}) ($area blocks, $subs subdivisions) | Flags: $flags"
+}
+
+/// Formats the trust list for a claim record.
+pub fn format_trust_list(c: ClaimRecord) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("[claims] Claim #")
+    b.push_u64(c.id)
+    b.push_str(" (Owner: ")
+    b.push_str(c.owner_name)
+    b.push_str(") trust: ")
+    let wrote = false
+    if c.public_trust != TRUST_NONE {
+        b.push_str("public=")
+        b.push_str(trust_label(c.public_trust))
+        wrote = true
+    }
+    for i in 0..c.trusts.len() {
+        if wrote {
+            b.push_str(", ")
+        }
+        b.push_str(c.trusts[i].display_name)
+        b.push_str("=")
+        b.push_str(trust_label(c.trusts[i].level))
+        wrote = true
+    }
+    if !wrote {
+        b.push_str("(none)")
+    }
+    b.into_str_lossy()
+}
